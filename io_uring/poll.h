@@ -47,3 +47,5 @@ bool io_poll_remove_all(struct io_ring_ctx *ctx, struct io_uring_task *tctx,
 			bool cancel_all);
 
 void io_poll_task_func(struct io_tw_req tw_req, io_tw_token_t tw);
+/* Caller holds uring_lock; routes cancellation through poll ownership. */
+void io_poll_request_cancel(struct io_kiocb *req);

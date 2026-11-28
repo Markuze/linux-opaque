@@ -9,6 +9,10 @@
 #include <linux/hashtable.h>
 #include <linux/io_uring.h>
 
+#ifdef CONFIG_SOCK_RX_OWNER
+#include <net/sock.h>
+#endif
+
 #include <trace/events/io_uring.h>
 
 #include <uapi/linux/io_uring.h>
@@ -21,6 +25,7 @@
 #include "kbuf.h"
 #include "poll.h"
 #include "cancel.h"
+#include "opaque.h"
 
 struct io_poll_update {
 	struct file			*file;
@@ -41,6 +46,44 @@ struct io_poll_table {
 	__poll_t result_mask;
 };
 
+static bool io_poll_rx_owned(struct io_kiocb *req)
+{
+#ifdef CONFIG_SOCK_RX_OWNER
+	struct socket *sock;
+
+	if (req->flags & REQ_F_CLEAR_POLLIN)
+		return false;
+	switch (req->opcode) {
+	case IORING_OP_READ:
+	case IORING_OP_READV:
+	case IORING_OP_READ_FIXED:
+	case IORING_OP_READV_FIXED:
+	case IORING_OP_READ_MULTISHOT:
+	case IORING_OP_RECV:
+	case IORING_OP_RECVMSG:
+	case IORING_OP_RECV_ZC:
+		break;
+	default:
+		return false;
+	}
+	sock = sock_from_file(req->file);
+	return sock && sock->sk && sock_rx_owned(sock->sk);
+#else
+	return false;
+#endif
+}
+
+static __poll_t io_poll_mask(struct io_kiocb *req, struct poll_table_struct *pt)
+{
+	/* Enroll before sampling persistent readiness, closing the wake/arm race. */
+	__poll_t mask = vfs_poll(req->file, pt);
+
+	mask |= io_opaque_poll_mask(req);
+	if (io_poll_rx_owned(req))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
 #define IO_POLL_CANCEL_FLAG	BIT(31)
 #define IO_POLL_RETRY_FLAG	BIT(30)
 #define IO_POLL_REF_MASK	GENMASK(29, 0)
@@ -50,6 +93,7 @@ struct io_poll_table {
  * maximise the margin between this amount and the moment when it overflows.
  */
 #define IO_POLL_REF_BIAS	128
+#define APOLL_MAX_RETRY		128
 
 #define IO_WQE_F_DOUBLE		1
 
@@ -218,6 +262,7 @@ enum {
 	IOU_POLL_REMOVE_POLL_USE_RES = 2,
 	IOU_POLL_REISSUE = 3,
 	IOU_POLL_REQUEUE = 4,
+	IOU_POLL_PARKED = 5,
 };
 
 static void __io_poll_execute(struct io_kiocb *req, int mask, unsigned tw_flags)
@@ -295,7 +340,7 @@ static int io_poll_check_events(struct io_kiocb *req, io_tw_token_t tw)
 			__poll_t events = req->apoll_events;
 			struct poll_table_struct pt = { ._key = events };
 
-			req->cqe.res = vfs_poll(req->file, &pt) & events;
+			req->cqe.res = io_poll_mask(req, &pt) & events;
 			/*
 			 * We got woken with a mask, but someone else got to
 			 * it first. The above vfs_poll() doesn't add us back
@@ -339,6 +384,8 @@ static int io_poll_check_events(struct io_kiocb *req, io_tw_token_t tw)
 				return IOU_POLL_REMOVE_POLL_USE_RES;
 			else if (ret == IOU_REQUEUE)
 				return IOU_POLL_REQUEUE;
+			else if (ret == IOU_POLL_PARK)
+				return IOU_POLL_PARKED;
 			if (ret != IOU_RETRY && ret < 0)
 				return ret;
 		}
@@ -372,6 +419,27 @@ void io_poll_task_func(struct io_tw_req tw_req, io_tw_token_t tw)
 	io_poll_remove_entries(req);
 	/* task_work always has ->uring_lock held */
 	hash_del(&req->hash_node);
+	if (ret == IOU_POLL_PARKED && !(atomic_read(&req->poll_refs) & IO_POLL_CANCEL_FLAG)) {
+		lockdep_assert_held(&req->ctx->uring_lock);
+		/*
+		 * We own poll_refs throughout removal. Both waitqueue locks have
+		 * now waited out every callback; no producer can acquire this
+		 * detached poll. The owner's separate cancel list pins the request.
+		 */
+		atomic_set(&req->poll_refs, 0);
+		req->flags &= ~(REQ_F_SINGLE_POLL | REQ_F_DOUBLE_POLL);
+		req->apoll->poll.retries = APOLL_MAX_RETRY;
+		return;
+	}
+	if (ret == IOU_POLL_PARKED)
+		ret = -ECANCELED;
+	if (ret < 0 && req->opcode == IORING_OP_OPAQUE_OBJ) {
+		io_tw_lock(req->ctx, tw);
+		if (io_opaque_rx_poll_finish(req, ret)) {
+			io_req_task_complete(tw_req, tw);
+			return;
+		}
+	}
 
 	if (req->opcode == IORING_OP_POLL_ADD) {
 		if (ret == IOU_POLL_DONE) {
@@ -408,6 +476,12 @@ static void io_poll_cancel_req(struct io_kiocb *req)
 	io_poll_execute(req, 0, 0);
 }
 
+void io_poll_request_cancel(struct io_kiocb *req)
+{
+	lockdep_assert_held(&req->ctx->uring_lock);
+	io_poll_cancel_req(req);
+}
+
 #define IO_ASYNC_POLL_COMMON	(EPOLLONESHOT | EPOLLPRI)
 
 static __cold int io_pollfree_wake(struct io_kiocb *req, struct io_poll *poll)
@@ -428,6 +502,14 @@ static int io_poll_wake(struct wait_queue_entry *wait, unsigned mode, int sync,
 
 	if (unlikely(mask & POLLFREE))
 		return io_pollfree_wake(req, poll);
+
+	if (mask & POLL_RX_OWNER) {
+		if (req->opcode != IORING_OP_OPAQUE_COLLECT &&
+		    !io_opaque_poll_mask(req) && !io_poll_rx_owned(req))
+			return 0;
+		/* The private key is never reported as file readiness. */
+		mask = 0;
+	}
 
 	/* for instances that support it check for an event match first */
 	if (mask && !(mask & (poll->events & ~IO_ASYNC_POLL_COMMON)))
@@ -609,7 +691,7 @@ static int __io_arm_poll_handler(struct io_kiocb *req,
 	if (poll->events & EPOLLEXCLUSIVE)
 		req->flags |= REQ_F_POLL_NO_LAZY;
 
-	mask = vfs_poll(req->file, &ipt->pt) & poll->events;
+	mask = io_poll_mask(req, &ipt->pt) & poll->events;
 
 	if (unlikely(ipt->error || !ipt->nr_entries)) {
 		io_poll_remove_entries(req);
@@ -683,8 +765,6 @@ static void io_async_queue_proc(struct file *file, struct wait_queue_head *head,
  * certain amount of retries before we give up. Given that this condition
  * should _rarely_ trigger even once, we should be fine with a larger value.
  */
-#define APOLL_MAX_RETRY		128
-
 static struct async_poll *io_req_alloc_apoll(struct io_kiocb *req,
 					     unsigned issue_flags)
 {

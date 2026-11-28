@@ -1295,7 +1295,7 @@ static int kcm_attach(struct socket *sock, struct socket *csock,
 	/* Check if sk_user_data is already by KCM or someone else.
 	 * Must be done under lock to prevent race conditions.
 	 */
-	if (csk->sk_user_data) {
+	if (csk->sk_user_data || sock_rx_owned(csk)) {
 		write_unlock_bh(&csk->sk_callback_lock);
 		kmem_cache_free(kcm_psockp, psock);
 		err = -EALREADY;

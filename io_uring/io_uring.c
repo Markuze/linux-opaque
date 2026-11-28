@@ -88,6 +88,7 @@
 #include "msg_ring.h"
 #include "memmap.h"
 #include "zcrx.h"
+#include "opaque.h"
 #include "bpf-ops.h"
 
 #include "timeout.h"
@@ -220,6 +221,7 @@ static void io_free_alloc_caches(struct io_ring_ctx *ctx)
 	io_alloc_cache_free(&ctx->rw_cache, io_rw_cache_free);
 	io_alloc_cache_free(&ctx->cmd_cache, io_cmd_cache_free);
 	io_futex_cache_free(ctx);
+	io_opaque_cache_free(ctx);
 	io_rsrc_cache_free(ctx);
 }
 
@@ -287,6 +289,11 @@ static __cold struct io_ring_ctx *io_ring_ctx_alloc(struct io_uring_params *p)
 	ctx->submit_state.free_list.next = NULL;
 	INIT_HLIST_HEAD(&ctx->waitid_list);
 	xa_init_flags(&ctx->zcrx_ctxs, XA_FLAGS_ALLOC);
+#ifdef CONFIG_IO_URING_OPAQUE_OBJ
+	xa_init_flags(&ctx->opaque_stores, XA_FLAGS_ALLOC | XA_FLAGS_ACCOUNT);
+	xa_init_flags(&ctx->opaque_registrations, XA_FLAGS_ACCOUNT);
+	INIT_LIST_HEAD(&ctx->opaque_waits);
+#endif
 #ifdef CONFIG_FUTEX
 	INIT_HLIST_HEAD(&ctx->futex_list);
 #endif
@@ -995,6 +1002,25 @@ static void io_req_put_file(struct io_kiocb *req, bool sync)
 		__fput_sync(file);
 	else
 		fput(file);
+}
+
+/* Durable multishot ledgers must distinguish queued overflow from CQ loss. */
+bool io_req_post_cqe32_overflow(struct io_kiocb *req, struct io_uring_cqe src[2])
+{
+	struct io_ring_ctx *ctx = req->ctx;
+	struct io_cqe cqe;
+	struct io_big_cqe big;
+	bool posted;
+
+	if (io_req_post_cqe32(req, src))
+		return true;
+	cqe = io_init_cqe(req->cqe.user_data, src[0].res, src[0].flags);
+	memcpy(&big, &src[1], sizeof(big));
+	spin_lock(&ctx->completion_lock);
+	posted = io_cqe_overflow_locked(ctx, &cqe, &big);
+	spin_unlock(&ctx->completion_lock);
+	ctx->submit_state.cq_flush = true;
+	return posted;
 }
 
 static void io_req_complete_post(struct io_kiocb *req, unsigned issue_flags)
@@ -2325,6 +2351,8 @@ static __cold void io_ring_ctx_free(struct io_ring_ctx *ctx)
 
 	mutex_lock(&ctx->uring_lock);
 	io_unregister_zcrx(ctx);
+	io_unregister_opaque(ctx);
+	io_opaque_rx_ctx_free(ctx);
 	io_cqring_overflow_kill(ctx);
 	io_eventfd_unregister(ctx);
 	io_free_alloc_caches(ctx);
@@ -2677,6 +2705,7 @@ static __cold void io_ring_ctx_wait_and_kill(struct io_ring_ctx *ctx)
 	xa_for_each(&ctx->personalities, index, creds)
 		io_unregister_personality(ctx, index);
 	io_terminate_zcrx(ctx);
+	io_terminate_opaque(ctx);
 	/* Drop these now, rather than async, to unpin the files */
 	io_sqe_buffers_unregister(ctx);
 	io_sqe_files_unregister(ctx);

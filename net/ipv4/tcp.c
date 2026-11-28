@@ -1676,6 +1676,18 @@ EXPORT_SYMBOL(tcp_recv_skb);
  *	- At present, there is no support for reading OOB data
  *	  or for 'peeking' the socket using this routine
  *	  (although both would be easy to implement).
+ *	- An actor that consumes the rest of an skb that is neither shared nor
+ *	  cloned may take over the references to the fragments of that skb from
+ *	  the consumed offset on, and set skb_shinfo(skb)->nr_frags to what it
+ *	  leaves. len, data_len and truesize must stay as they are: this
+ *	  routine looks at len again, and tcp_eat_recv_skb() uncharges truesize
+ *	  and frees the skb as soon as the actor returns. The actor must keep
+ *	  the socket locked for the whole call, from its first look at the skb
+ *	  until it returns. An actor that drops the lock cannot know that the
+ *	  skb is still in the queue (see tcp_recv_skb()), nor that nobody else
+ *	  is reading its fragments. A helper in net/core for the takeover, and a
+ *	  flag in read_descriptor_t with which an actor opts in, are left for a
+ *	  later change.
  */
 static int __tcp_read_sock(struct sock *sk, read_descriptor_t *desc,
 			   sk_read_actor_t recv_actor, bool noack,
@@ -1758,6 +1770,8 @@ out:
 int tcp_read_sock(struct sock *sk, read_descriptor_t *desc,
 		  sk_read_actor_t recv_actor)
 {
+	if (sock_rx_owner_conflict(sk, desc, recv_actor))
+		return -EBUSY;
 	return __tcp_read_sock(sk, desc, recv_actor, false,
 			       &tcp_sk(sk)->copied_seq);
 }
@@ -1767,6 +1781,8 @@ int tcp_read_sock_noack(struct sock *sk, read_descriptor_t *desc,
 			sk_read_actor_t recv_actor, bool noack,
 			u32 *copied_seq)
 {
+	if (sock_rx_owner_conflict(sk, desc, recv_actor))
+		return -EBUSY;
 	return __tcp_read_sock(sk, desc, recv_actor, noack, copied_seq);
 }
 
@@ -1775,6 +1791,8 @@ int tcp_read_skb(struct sock *sk, skb_read_actor_t recv_actor)
 	struct sk_buff *skb;
 	int copied = 0;
 
+	if (sock_rx_owned(sk))
+		return -EBUSY;
 	if (sk->sk_state == TCP_LISTEN)
 		return -ENOTCONN;
 
@@ -1847,6 +1865,13 @@ int __tcp_set_rcvlowat(struct sock *sk, int val, bool wakeup)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	int space, cap;
+#ifdef CONFIG_SOCK_RX_OWNER
+	const struct sock_rx_owner *owner = READ_ONCE(sk->sk_rx_owner);
+
+	/* Socket locking also serializes owner attach/detach and its lifetime. */
+	if (owner && owner->rcvlowat_one && val != 0 && val != 1)
+		return -EBUSY;
+#endif
 
 	if (sk->sk_userlocks & SOCK_RCVBUF_LOCK)
 		cap = sk->sk_rcvbuf >> 1;
@@ -1945,6 +1970,9 @@ static bool can_map_frag(const skb_frag_t *frag)
 	page = skb_frag_page(frag);
 
 	if (PageCompound(page) || page->mapping)
+		return false;
+	/* A memory provider hands this page to a device again: copy it. */
+	if (net_mp_page_nomap(page))
 		return false;
 
 	return true;
@@ -2234,6 +2262,8 @@ static int tcp_zerocopy_receive(struct sock *sk,
 	int inq = tcp_inq(sk);
 	int ret;
 
+	if (sock_rx_owned(sk))
+		return -EBUSY;
 	zc->copybuf_len = 0;
 	zc->msg_flags = 0;
 
@@ -2690,6 +2720,8 @@ static int tcp_recvmsg_locked(struct sock *sk, struct msghdr *msg, size_t len,
 	u32 peek_offset = 0;
 	u32 urg_hole = 0;
 
+	if (sock_rx_owned(sk))
+		return -EBUSY;
 	err = -ENOTCONN;
 	if (sk->sk_state == TCP_LISTEN)
 		goto out;
@@ -2729,6 +2761,11 @@ static int tcp_recvmsg_locked(struct sock *sk, struct msghdr *msg, size_t len,
 	do {
 		u32 offset;
 
+		/* Ownership may have changed while this reader slept for data. */
+		if (sock_rx_owned(sk)) {
+			copied = copied ?: -EBUSY;
+			break;
+		}
 		/* Are we at urgent data? Stop if we have read anything or have SIGURG pending. */
 		if (unlikely(tp->urg_data) && tp->urg_seq == *seq) {
 			if (copied)
@@ -3393,9 +3430,11 @@ int tcp_disconnect(struct sock *sk, int flags)
 	if (old_state == TCP_LISTEN) {
 		inet_csk_listen_stop(sk);
 	} else if (unlikely(tp->repair)) {
+		sock_rx_owner_error(sk, -ECONNABORTED);
 		WRITE_ONCE(sk->sk_err, ECONNABORTED);
 	} else if (tcp_need_reset(old_state)) {
 		tcp_send_active_reset(sk, SK_RST_REASON_TCP_STATE);
+		sock_rx_owner_error(sk, -ECONNRESET);
 		WRITE_ONCE(sk->sk_err, ECONNRESET);
 	} else if (tp->snd_nxt != tp->write_seq &&
 		   (1 << old_state) & (TCPF_CLOSING | TCPF_LAST_ACK)) {
@@ -3404,10 +3443,14 @@ int tcp_disconnect(struct sock *sk, int flags)
 		 */
 		tcp_send_active_reset(sk,
 				      SK_RST_REASON_TCP_DISCONNECT_WITH_DATA);
+		sock_rx_owner_error(sk, -ECONNRESET);
 		WRITE_ONCE(sk->sk_err, ECONNRESET);
-	} else if (old_state == TCP_SYN_SENT)
+	} else if (old_state == TCP_SYN_SENT) {
+		sock_rx_owner_error(sk, -ECONNRESET);
 		WRITE_ONCE(sk->sk_err, ECONNRESET);
+	}
 
+	sock_rx_owner_error(sk, -READ_ONCE(sk->sk_err) ?: -ECONNRESET);
 	tcp_clear_xmit_timers(sk);
 	__skb_queue_purge(&sk->sk_receive_queue);
 	WRITE_ONCE(tp->copied_seq, tp->rcv_nxt);
@@ -4002,7 +4045,9 @@ int do_tcp_setsockopt(struct sock *sk, int level, int optname,
 		break;
 
 	case TCP_REPAIR:
-		if (!tcp_can_repair_sock(sk))
+		if (sock_rx_owned(sk))
+			err = -EBUSY;
+		else if (!tcp_can_repair_sock(sk))
 			err = -EPERM;
 		else if (val == TCP_REPAIR_ON) {
 			tp->repair = 1;

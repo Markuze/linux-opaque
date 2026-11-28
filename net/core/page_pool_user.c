@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/cpuhotplug.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/xarray.h>
@@ -170,7 +171,15 @@ page_pool_nl_stats_fill(struct sk_buff *rsp, const struct page_pool *pool,
 	    nla_put_uint(rsp, NETDEV_A_PAGE_POOL_STATS_RECYCLE_RING_FULL,
 			 stats.recycle_stats.ring_full) ||
 	    nla_put_uint(rsp, NETDEV_A_PAGE_POOL_STATS_RECYCLE_RELEASED_REFCNT,
-			 stats.recycle_stats.released_refcnt))
+			 stats.recycle_stats.released_refcnt) ||
+	    nla_put_uint(rsp, NETDEV_A_PAGE_POOL_STATS_ALLOC_MAG,
+			 stats.alloc_stats.mag) ||
+	    nla_put_uint(rsp, NETDEV_A_PAGE_POOL_STATS_ALLOC_DEPOT,
+			 stats.alloc_stats.depot) ||
+	    nla_put_uint(rsp, NETDEV_A_PAGE_POOL_STATS_RECYCLE_MAG,
+			 stats.recycle_stats.mag) ||
+	    nla_put_uint(rsp, NETDEV_A_PAGE_POOL_STATS_RECYCLE_MAG_SPILL,
+			 stats.recycle_stats.mag_spill))
 		goto err_cancel_msg;
 
 	genlmsg_end(rsp, hdr);
@@ -479,9 +488,36 @@ static struct notifier_block page_pool_netdevice_nb = {
 	.notifier_call = page_pool_netdevice_event,
 };
 
+/* Drain the local pair of an offline CPU. Its empty containers stay attached
+ * for a future online event. Pools stay listed until their pages are gone.
+ */
+static int page_pool_cpu_dead(unsigned int cpu)
+{
+	struct page_pool *pool;
+	unsigned long id;
+
+	mutex_lock(&page_pools_lock);
+	xa_for_each(&page_pools, id, pool)
+		page_pool_mag_cpu_dead(pool, cpu);
+	mutex_unlock(&page_pools_lock);
+
+	return 0;
+}
+
 static int __init page_pool_user_init(void)
 {
-	return register_netdevice_notifier(&page_pool_netdevice_nb);
+	int err;
+
+	err = register_netdevice_notifier(&page_pool_netdevice_nb);
+	if (err)
+		return err;
+
+	err = cpuhp_setup_state_nocalls(CPUHP_PAGE_POOL_DEAD, "net/page_pool:dead",
+					NULL, page_pool_cpu_dead);
+	if (err < 0)
+		unregister_netdevice_notifier(&page_pool_netdevice_nb);
+
+	return err < 0 ? err : 0;
 }
 
 subsys_initcall(page_pool_user_init);

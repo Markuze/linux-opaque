@@ -120,6 +120,8 @@ enum {
 	 * valid error code, yet less than -MAX_ERRNO and valid internally.
 	 */
 	IOU_REQUEUE		= -3072,
+	/* Multishot poll relinquishes readiness; an owner credit kick resumes it. */
+	IOU_POLL_PARK		= -3073,
 };
 
 struct io_defer_entry {
@@ -181,6 +183,7 @@ bool io_post_aux_cqe(struct io_ring_ctx *ctx, u64 user_data, s32 res, u32 cflags
 void io_add_aux_cqe(struct io_ring_ctx *ctx, u64 user_data, s32 res, u32 cflags);
 bool io_req_post_cqe(struct io_kiocb *req, s32 res, u32 cflags);
 bool io_req_post_cqe32(struct io_kiocb *req, struct io_uring_cqe src_cqe[2]);
+bool io_req_post_cqe32_overflow(struct io_kiocb *req, struct io_uring_cqe cqe[2]);
 void __io_commit_cqring_flush(struct io_ring_ctx *ctx);
 
 unsigned io_linked_nr(struct io_kiocb *req);

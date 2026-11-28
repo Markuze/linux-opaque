@@ -517,7 +517,7 @@ int ovpn_tcp_socket_attach(struct ovpn_socket *ovpn_sock,
 	int ret;
 
 	/* make sure no pre-existing encapsulation handler exists */
-	if (ovpn_sock->sk->sk_user_data)
+	if (ovpn_sock->sk->sk_user_data || sock_rx_owned(ovpn_sock->sk))
 		return -EBUSY;
 	rcu_assign_sk_user_data(ovpn_sock->sk, ovpn_sock);
 

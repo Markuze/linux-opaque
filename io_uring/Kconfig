@@ -15,6 +15,71 @@ config IO_URING_BPF
 	depends on BPF
 	depends on NET
 
+config IO_URING_ZCRX_MAIO_DIAG
+	bool "MAIO per-instance provider diagnostics"
+	depends on IO_URING_ZCRX && DEBUG_FS
+	default n
+	help
+	  Count custom MAIO synchronization and vector RX reference/copy sites.
+	  Charged per-instance, per-CPU task/softirq/hardirq storage and read-only
+	  debugfs snapshots are intended for quiescent diagnostic accounting.
+	  Probes disable local interrupts briefly and add significant overhead;
+	  they do not change the slot allocator or fallback policy.
+
+config IO_URING_OPAQUE_OBJ
+	bool "io_uring opaque TCP payload objects"
+	default n
+	depends on IO_URING && INET
+	select SOCK_RX_OWNER
+	select IRQ_WORK
+	help
+	  Retain immutable TCP payloads as kernel-resident objects that can
+	  be inspected, transmitted and compacted through io_uring. No network
+	  device zerocopy support or mapped receive area is required.
+	  Applications manage payload lifetime through generation handles.
+
+config IO_URING_OPAQUE_RX_COPY_DIAG
+	bool "Diagnostic-only opaque vector RX copy byte attribution"
+	depends on IO_URING_OPAQUE_OBJ && 64BIT && MMU
+	default n
+	help
+	  Count disjoint capture-copy byte reasons in named and mapped RX domains
+	  and print one bounded summary at final destruction of a successfully
+	  registered domain. No userspace ABI. For isolated diagnostics only:
+	  do not use this image for timing or production measurements.
+
+config IO_URING_OPAQUE_RX_KUNIT_TEST
+	bool "KUnit checks for opaque RX head ownership and accounting"
+	depends on KUNIT=y && IO_URING_OPAQUE_OBJ && 64BIT && MMU
+	default n
+	help
+	  Exercise real skb head retention/copy, base-page clipping, append
+	  budget accounting and current vector STAT park history. No devices
+	  or production hooks are required; page-pool coverage needs PAGE_POOL.
+	  The small fixture does not import the old full opaque object suite.
+
+config IO_URING_OPAQUE_STREAM_DEBUG
+	bool "Opaque stream full validation and diagnostics"
+	depends on IO_URING_OPAQUE_OBJ && DEBUG_KERNEL && PROC_FS
+	default n
+	help
+	  Walk the entire owned extent chain on every stream decision, in
+	  addition to the constant-time checks of each visited extent. This
+	  defaults io_uring.opaque_stream_debug to true; the parameter can
+	  be changed at runtime for comparisons within a single boot.
+	  Also compile unstable per-stream allocator and scheduling diagnostics
+	  into ring fdinfo. Diagnostics remain available when the runtime full
+	  validation switch is off. Local safety checks are always enabled.
+
+config IO_URING_OPAQUE_ABI_KUNIT_TEST
+	bool "KUnit checks for the production opaque ABI layouts"
+	depends on KUNIT=y && IO_URING_OPAQUE_OBJ
+	default n
+	help
+	  Check the current store/config/stat layouts, named-vector RX
+	  ledger layouts, reserved namespaces and original ZCRX stats prefix.
+	  These tests need no devices and add no hooks to the production paths.
+
 config IO_URING_BPF_OPS
 	def_bool y
 	depends on IO_URING

@@ -4,8 +4,13 @@
 #define _NET_PAGE_POOL_TYPES_H
 
 #include <linux/dma-direction.h>
+#include <linux/list.h>
+#include <linux/local_lock.h>
+#include <linux/magazine.h>
 #include <linux/ptr_ring.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <net/netmem.h>
 
@@ -31,8 +36,15 @@
  */
 #define PP_FLAG_ALLOW_UNREADABLE_NETMEM BIT(3)
 
+#define PP_FLAG_PRIVATE_HEADERS	BIT(4) /* Pool pages never hold a header the
+					* stack parses: the driver copies
+					* headers into a private skb head.
+					* Lets a readable memory provider bind.
+					*/
+
 #define PP_FLAG_ALL		(PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV | \
-				 PP_FLAG_SYSTEM_POOL | PP_FLAG_ALLOW_UNREADABLE_NETMEM)
+				 PP_FLAG_SYSTEM_POOL | PP_FLAG_ALLOW_UNREADABLE_NETMEM | \
+				 PP_FLAG_PRIVATE_HEADERS)
 
 /* Index limit to stay within PP_DMA_INDEX_BITS for DMA indices */
 #define PP_DMA_INDEX_LIMIT XA_LIMIT(1, BIT(PP_DMA_INDEX_BITS) - 1)
@@ -67,11 +79,27 @@ struct pp_alloc_cache {
 	netmem_ref cache[PP_ALLOC_CACHE_SIZE];
 };
 
+/*
+ * Magazines hold the pages that are returned outside the NAPI context, until
+ * the allocation side takes them. A magazine is as large as a refill of the
+ * alloc cache. See the comment on the
+ * magazines in net/core/page_pool.c.
+ */
+#define PP_MAG_SIZE		PP_ALLOC_CACHE_REFILL
+
+/* Each possible CPU keeps an attached pair for the life of the pool. */
+struct page_pool_mag_cpu {
+	local_lock_t bh_lock;
+	struct magazine_user user;
+	struct page_pool *pool;
+	struct work_struct flush;
+};
+
 /**
  * struct page_pool_params - page pool parameters
  * @fast:	params accessed frequently on hotpath
  * @order:	2^order pages on allocation
- * @pool_size:	size of the ptr_ring
+ * @pool_size:	size of the ptr_ring and the depot's storage provision
  * @nid:	NUMA node id to allocate from pages from
  * @dev:	device, for DMA pre-mapping purposes
  * @napi:	NAPI which is the sole consumer of pages, otherwise NULL
@@ -82,7 +110,9 @@ struct pp_alloc_cache {
  * @netdev:	netdev this pool will serve (leave as NULL if none or multiple)
  * @queue_idx:	queue idx this page_pool is being created for.
  * @flags:	PP_FLAG_DMA_MAP, PP_FLAG_DMA_SYNC_DEV, PP_FLAG_SYSTEM_POOL,
- *		PP_FLAG_ALLOW_UNREADABLE_NETMEM.
+ *		PP_FLAG_ALLOW_UNREADABLE_NETMEM, PP_FLAG_PRIVATE_HEADERS.
+ *		A driver that sets PP_FLAG_ALLOW_UNREADABLE_NETMEM or
+ *		PP_FLAG_PRIVATE_HEADERS must also set @netdev and @queue_idx.
  */
 struct page_pool_params {
 	struct_group_tagged(page_pool_params_fast, fast,
@@ -113,8 +143,11 @@ struct page_pool_params {
  * @slow_high_order: slow path high order allocations
  * @empty:	ptr ring is empty, so a slow path allocation was forced
  * @refill:	an allocation which triggered a refill of the cache
- * @waive:	pages obtained from the ptr ring that cannot be added to
- *		the cache due to a NUMA mismatch
+ * @waive:	pages obtained from the ptr ring or a magazine that cannot be
+ *		added to the cache due to a NUMA mismatch
+ * @mag:	an allocation which triggered a refill of the cache from the
+ *		magazines
+ * @depot:	of those, the refills that took a magazine from the depot
  */
 struct page_pool_alloc_stats {
 	u64 fast;
@@ -123,6 +156,8 @@ struct page_pool_alloc_stats {
 	u64 empty;
 	u64 refill;
 	u64 waive;
+	u64 mag;
+	u64 depot;
 };
 
 /**
@@ -132,6 +167,9 @@ struct page_pool_alloc_stats {
  * @ring:	page placed into the ptr ring
  * @ring_full:	page released from page pool because the ptr ring was full
  * @released_refcnt:	page released (and not recycled) because refcnt > 1
+ * @mag:	page placed into a magazine of the CPU
+ * @mag_spill:	return could not enter a magazine and tried the ptr ring;
+ *		the page counts in @ring or @ring_full as well
  */
 struct page_pool_recycle_stats {
 	u64 cached;
@@ -139,6 +177,8 @@ struct page_pool_recycle_stats {
 	u64 ring;
 	u64 ring_full;
 	u64 released_refcnt;
+	u64 mag;
+	u64 mag_spill;
 };
 
 /**
@@ -167,10 +207,26 @@ struct page_pool_stats {
 
 struct memory_provider_ops;
 
+/* Flags for struct pp_memory_provider_params. */
+#define PP_MP_F_READABLE	BIT(0) /* The provider returns struct page memory
+					* that the CPU can read. The queue needs
+					* no header split. The pool needs no DMA
+					* mapping. A pool binds the provider if the
+					* driver set PP_FLAG_PRIVATE_HEADERS or
+					* PP_FLAG_ALLOW_UNREADABLE_NETMEM. The
+					* provider may map its pages into user
+					* space. The pool recycles a page that is
+					* quiet, which nobody but those mappings
+					* holds, see page_pool_page_is_quiet(), and
+					* gives any other page to the provider.
+					*/
+#define PP_MP_F_ALL		PP_MP_F_READABLE
+
 struct pp_memory_provider_params {
 	void *mp_priv;
 	const struct memory_provider_ops *mp_ops;
 	u32 rx_page_size;
+	u32 flags;	/* PP_MP_F_* */
 };
 
 struct page_pool {
@@ -183,6 +239,7 @@ struct page_pool {
 	bool dma_map:1;			/* Perform DMA mapping */
 	bool dma_sync:1;		/* Perform DMA sync for device */
 	bool dma_sync_for_cpu:1;	/* Perform DMA sync for cpu */
+	bool mp_readable:1;		/* mp_ops hands out readable pages */
 #ifdef CONFIG_PAGE_POOL_STATS
 	bool system:1;			/* This is a global percpu pool */
 #endif
@@ -231,6 +288,15 @@ struct page_pool {
 	 * TODO: Implement bulk return pages into this structure.
 	 */
 	struct ptr_ring ring;
+
+	/* Pages that are returned outside the NAPI context go to the
+	 * magazines of the returning CPU first, see page_pool_recycle_in_mag().
+	 * The depot exchanges full and empty magazines between the CPUs, and
+	 * the ring is below it.
+	 */
+	struct page_pool_mag_cpu __percpu *mag;
+	bool mag_off;			/* destroy: returns bypass the magazines */
+	struct magazine_depot depot ____cacheline_aligned_in_smp;
 
 	void *mp_priv;
 	const struct memory_provider_ops *mp_ops;

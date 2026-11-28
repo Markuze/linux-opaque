@@ -41,6 +41,33 @@ Architecture overview
                           |   Fast cache    |     |  ptr-ring cache  |
                           +-----------------+     +------------------+
 
+The fast cache is the part of the pool that only the NAPI context uses, so it
+takes no lock. A page that comes back from another context cannot go there.
+This is a socket buffer that another CPU frees, or a consumer that frees the
+pages of its receive from process context. Such a page goes to a *magazine* of
+the CPU that returns it. Every CPU has two magazines for each pool, each of
+``PP_ALLOC_CACHE_REFILL`` pages (64 for 4 KiB pages), and it uses them without
+a lock or an atomic operation. When both are full on a return, or both are
+empty on an allocation, the CPU exchanges one with the *depot* of the pool,
+which holds magazines under a single lock. With depot provision N, magazine size
+M and P possible CPUs, at most ``(ceil(N/M) + 1 + 2P) * M`` magazine slots
+exist. N is the ring size. A return unable to exchange a full magazine retains
+its page and tries the ptr-ring; local slack on another CPU may be inaccessible.
+The ptr-ring also takes the pages of the XDP bulk return.
+
+This provision costs ``ceil(N/M) + 1 + 2P`` magazine containers and
+``P`` per-CPU pair records per ordinary pool. The system creates one system
+pool per possible CPU; these pools use no magazines or depot storage, avoiding
+quadratic setup memory. Both local and remote returns to a system pool use the
+existing fast cache or ptr-ring path. If magazine setup fails for another pool,
+the pool likewise continues with its original fast cache and ptr-ring.
+
+The allocation side takes a page from its CPU's magazines, then the depot,
+then the ptr-ring. Only when
+all of them are empty, it takes pages from the page allocator or the memory
+provider. A page in a magazine, in the depot or in the ptr-ring counts as in
+flight until the pool allocates it again or is destroyed.
+
 Monitoring
 ==========
 Information about allocated page pools, their memory use, recycling statistics
@@ -49,6 +76,13 @@ etc. can be accessed via the netdev genetlink family
 
 Statistics
 ----------
+
+The magazines have their own counters. A page that enters a magazine counts in
+``recycle-mag``. A return the magazines cannot accept counts in
+``recycle-mag-spill`` and then tries the ring. A page taken from the magazines counts in
+``alloc-mag``, and in ``alloc-depot`` if it took a magazine from the depot.
+The ethtool strings are ``rx_pp_recycle_mag``, ``rx_pp_recycle_mag_spill``,
+``rx_pp_alloc_mag`` and ``rx_pp_alloc_depot``.
 
 .. kernel-doc:: include/net/page_pool/types.h
    :identifiers: struct page_pool_recycle_stats

@@ -4,19 +4,29 @@
 
 #include <linux/io_uring_types.h>
 #include <linux/dma-buf.h>
+#include <linux/mm.h>
+#include <linux/local_lock.h>
 #include <linux/socket.h>
 #include <net/page_pool/types.h>
+#include <net/page_pool/helpers.h>
 #include <net/net_trackers.h>
 
-#define ZCRX_SUPPORTED_REG_FLAGS	(ZCRX_REG_IMPORT | ZCRX_REG_NODEV)
+#include "zcrx_diag.h"
+
+#define ZCRX_SUPPORTED_REG_FLAGS	(ZCRX_REG_IMPORT | ZCRX_REG_NODEV |\
+					 ZCRX_REG_MAIO)
 #define ZCRX_FEATURES			(ZCRX_FEATURE_RX_PAGE_SIZE |\
 					 ZCRX_FEATURE_EVENT)
 #define ZCRX_EVENT_TYPE_MASK		((1U << ZCRX_EVENT_ALLOC_FAIL) |\
 					 (1U << ZCRX_EVENT_COPY))
 
+#define IO_DMA_ATTR (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
+
 struct io_zcrx_mem {
 	unsigned long			size;
 	bool				is_dmabuf;
+	/* order-0 pages that the kernel allocated, see IORING_ZCRX_AREA_KERNEL */
+	bool				is_kernel;
 
 	struct page			**pages;
 	unsigned long			nr_folios;
@@ -28,19 +38,182 @@ struct io_zcrx_mem {
 	struct dma_buf			*dmabuf;
 };
 
+/* Provider authority. FREE/OWNED/RETURNING transitions use cmpxchg/release. */
+enum {
+	IO_ZCRX_KSLOT_FREE,	/* discoverable, including CPU-local index hints */
+	IO_ZCRX_KSLOT_OWNED,	/* handed out: a page pool owns it, or it is a copy page */
+	IO_ZCRX_KSLOT_LIMBO,	/* in the limbo list: an outsider holds a reference */
+	IO_ZCRX_KSLOT_GONE,	/* released after the close, the area holds no reference */
+	IO_ZCRX_KSLOT_RETURNING,	/* returner or GC-begin reserves this slot */
+};
+
+/* A run of pages with consecutive page frame numbers in consecutive slots. */
+struct io_zcrx_kchunk {
+	unsigned long		base_pfn;
+	u32			nr_pages;
+	u32			first_slot;
+};
+
+/* Caller-owned, zero-initialized storage. Do not copy or move a live token.
+ * The caller serializes operations on it and retains its storage until
+ * complete/abort invalidates it. Its reference pins ifq, not maio_users. */
+struct io_zcrx_gc_token {
+	struct io_zcrx_ifq *ifq;
+	u64 generation;
+	u64 recycle_epoch;
+	u32 slot;
+};
+
+/* Token fields: ifq->alloc_lock. Epoch writer owns the slot's state transition. */
+struct io_zcrx_gc_slot {
+	atomic64_t recycle_epoch;
+	u64 claim_generation;
+	struct io_zcrx_gc_token *owner;
+	bool quarantined;
+};
+
+#define IO_ZCRX_SLOT_HINTS 32
+#define IO_ZCRX_STOCK_SHIFT 6
+#define IO_ZCRX_STOCK_FANOUT ((u32)BIT(IO_ZCRX_STOCK_SHIFT))
+#define IO_ZCRX_STOCK_LEVELS 6
+#define IO_ZCRX_COLD_PASSES 2
+#define IO_ZCRX_DRAIN_POLLS 4
+
+enum io_zcrx_slot_stat {
+	IO_ZCRX_S_RETURN,
+	IO_ZCRX_S_QUIET,
+	IO_ZCRX_S_LIMBO,
+	IO_ZCRX_S_GC,
+	IO_ZCRX_S_CLOSED,
+	IO_ZCRX_S_GATED,
+	IO_ZCRX_S_CONTEXT,
+	IO_ZCRX_S_SEQ_SAT,
+	IO_ZCRX_S_POOL_RELEASE,
+	IO_ZCRX_S_COPY_LAST,
+	IO_ZCRX_S_REFILL_MISS,
+	IO_ZCRX_S_COLD_PASS,
+	IO_ZCRX_S_COLD_RETRY,
+	IO_ZCRX_S_COLD_GATE,
+	IO_ZCRX_S_GATE_BACKOFF,
+	IO_ZCRX_S_STATE_READ,
+	IO_ZCRX_S_BATCH_PUSH,
+	IO_ZCRX_S_BATCH_POP,
+	IO_ZCRX_S_BATCH_BUSY,
+	IO_ZCRX_S_NR,
+};
+
+/* Internal diagnostic symbol: task, serving-softirq, hardirq; local writers. */
+struct io_zcrx_slot_stats {
+	u64 item[3][IO_ZCRX_S_NR];
+};
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
+DECLARE_PER_CPU(struct io_zcrx_slot_stats, io_zcrx_maio_slot_stats);
+#endif
+
+/* Preallocated hint descriptors, not payload ownership. Zero is the null ID. */
+struct io_zcrx_slot_batch {
+	u32 slots[IO_ZCRX_SLOT_HINTS];
+	u32 next;
+};
+
+/* Hints do not reserve stock. A remote CPU can claim any FREE slot. */
+struct io_zcrx_slot_cache {
+	u32 slots[IO_ZCRX_SLOT_HINTS];
+	u32 count;
+	u32 cursor;
+	/* Single local writer; odd around fast FREE publication or claim. */
+	atomic64_t publish_seq;
+	u64 published;
+	u64 claimed;
+	u32 return_batch;
+	u32 return_count;
+	u32 batch_retry;
+	u32 recycle_batch;
+};
+
+struct io_zcrx_slot_cpu {
+	local_lock_t task_lock;
+	local_lock_t irq_lock;
+	struct io_zcrx_slot_cache task;
+	struct io_zcrx_slot_cache irq;
+};
+
+/*
+ * Bookkeeping of a kernel area. The pages are in area->mem.pages and are
+ * indexed by slot.
+ */
+struct io_zcrx_kmem {
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
+	struct io_zcrx_diag *diag;
+#endif
+	/* Sorted by base_pfn. Never changes after the area is created. */
+	struct io_zcrx_kchunk	*chunks;
+	u32			nr_chunks;
+	/* Per-slot authority. LIMBO/token changes additionally hold alloc_lock. */
+	u32			*state;
+	struct io_zcrx_slot_cpu __percpu *cpu;
+	/* Cold empty-check scratch, two sequences per CPU ID. alloc_lock */
+	u64			*scan_seq;
+	/* May-contain-FREE tree; only a gated exact scan clears a node. */
+	u8			*stock;
+	u32			stock_off[IO_ZCRX_STOCK_LEVELS];
+	u32			stock_nr[IO_ZCRX_STOCK_LEVELS];
+	u32			stock_levels;
+	struct io_zcrx_slot_batch *batches;
+	u32			nr_batches;
+	/* 16-bit ID, 48-bit generation. Never wrap a stack generation. */
+	atomic64_t		batch_full;
+	atomic64_t		batch_empty;
+	/* alloc_lock; gate references can survive a bounded drain-poll backoff. */
+	u32			gate_users;
+	/* Lockless READ_ONCE pairs with the gate/sequence barriers. Use a byte:
+	 * GCC's UBSAN_BOOL lowering can turn a volatile bool into __tsan_read1.
+	 */
+	u8			cold_gate;
+	u64			locked_published;
+	u64			locked_claimed;
+	/* Setup-accounted separately from store H+I; never allocated on return. */
+	struct io_zcrx_gc_slot	*gc_slots;
+	/* FIFO ring of slots in limbo, one entry per slot at most. ->alloc_lock */
+	u32			*limbo;
+	u32			limbo_head;
+	u32			limbo_count;
+	/* Dequeues, including rotations: shared progress for bounded passes. */
+	u64			limbo_scanned;
+	/*
+	 * The instance has no user left, see io_zcrx_kmem_close(). A slot that
+	 * comes back releases its page. ->alloc_lock
+	 */
+	u8			closed;
+};
+
 struct io_zcrx_area {
 	struct net_iov_area	nia;
 	struct io_zcrx_ifq	*ifq;
 	atomic_t		*user_refs;
+	/* only for a kernel area, then nia.niovs is NULL and nia.num_niovs counts the slots */
+	struct io_zcrx_kmem	*kmem;
+	/* Setup-owned collector shared by every store bound to this area. */
+	struct io_opaque_gc	*opaque_gc;
 
 	bool			is_mapped;
 	u16			area_id;
 
-	/* freelist */
+	/* Non-kernel free inventory; kernel areas use kmem->state and local hints. */
 	u32			free_count;
+	/* Kernel areas retain this array as scratch for the cold close path. */
 	u32			*freelist;
 
 	struct io_zcrx_mem	mem;
+};
+
+/*
+ * A slot is the unit that the refill ring and the CQE offsets address. It is
+ * the idx-th net_iov of the area, or the idx-th page of a kernel area.
+ */
+struct io_zcrx_slot {
+	struct io_zcrx_area	*area;
+	u32			idx;
 };
 
 struct zcrx_rq_hdr {
@@ -49,6 +222,9 @@ struct zcrx_rq_hdr {
 };
 
 struct zcrx_rq {
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
+	struct io_zcrx_diag *diag;
+#endif
 	spinlock_t			lock;
 	struct zcrx_rq_hdr		*ring;
 	struct io_uring_zcrx_rqe	*rqes;
@@ -58,6 +234,9 @@ struct zcrx_rq {
 };
 
 struct io_zcrx_ifq {
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
+	struct io_zcrx_diag *diag;
+#endif
 	/* read-protected by any of: ->pp_lock, ->alloc_lock, ->rq.lock */
 	struct io_zcrx_area		**areas;
 	unsigned			nr_areas;
@@ -66,6 +245,23 @@ struct io_zcrx_ifq {
 	struct user_struct		*user;
 	struct mm_struct		*mm_account;
 	bool				kern_readable;
+	/*
+	 * MAIO instance: one area of kernel pages. A slot of the area is a
+	 * page, not a net_iov.
+	 */
+	bool				maio;
+	/* the process maps the area of a MAIO instance through this region */
+	struct io_mapped_region		area_region;
+	/* MAIO: receive queues of the device that have the provider */
+	u32				nr_rxq;
+	/* MAIO: the area had no free page at the last allocation. ->alloc_lock */
+	u8				maio_exhausted;
+	/*
+	 * MAIO: the users of the area. The rings and files of user_refs count
+	 * as one, and each store that binds the instance counts as one. The
+	 * last one closes the area, see zcrx_maio_close().
+	 */
+	refcount_t			maio_users;
 
 	struct zcrx_rq			rq ____cacheline_aligned_in_smp;
 	spinlock_t			alloc_lock ____cacheline_aligned_in_smp;
@@ -93,6 +289,26 @@ struct io_zcrx_ifq {
 	struct zcrx_stats		*notif_stats;
 };
 
+static inline void zcrx_stat_add(__u64 *p, s64 v)
+{
+	WRITE_ONCE(*p, READ_ONCE(*p) + v);
+}
+
+static inline u64 zcrx_area_id_to_token(u32 area_id)
+{
+	return (u64)area_id << IORING_ZCRX_AREA_SHIFT;
+}
+
+static inline struct io_zcrx_ifq *io_pp_to_ifq(struct page_pool *pp)
+{
+	return pp->mp_priv;
+}
+
+static inline bool io_zcrx_page_is_quiet(struct page *page)
+{
+	return page_pool_page_is_quiet(page);
+}
+
 #if defined(CONFIG_IO_URING_ZCRX)
 int io_zcrx_ctrl(struct io_ring_ctx *ctx, void __user *arg, unsigned nr_arg);
 int io_register_zcrx(struct io_ring_ctx *ctx,
@@ -104,29 +320,134 @@ int io_zcrx_recv(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 		 unsigned issue_flags, unsigned int *len);
 struct io_mapped_region *io_zcrx_get_region(struct io_ring_ctx *ctx,
 					    unsigned int id);
+struct io_mapped_region *io_zcrx_get_area_region(struct io_ring_ctx *ctx,
+						 unsigned int id);
+
+/* zcrx.c, used by zcrx_maio.c */
+unsigned int io_zcrx_ring_refill(struct page_pool *pp, struct io_zcrx_ifq *ifq,
+				 netmem_ref *netmems, unsigned int to_alloc);
+void zcrx_send_notif(struct io_zcrx_ifq *ifq, unsigned int type);
+void io_put_zcrx_ifq(struct io_zcrx_ifq *ifq);
+void io_zcrx_maio_drop_user(struct io_zcrx_ifq *ifq);
+extern const struct memory_provider_ops io_uring_pp_maio_ops;
+
+/* zcrx_maio.c */
+int io_zcrx_kmem_import(struct io_zcrx_ifq *ifq, struct io_zcrx_mem *mem,
+			const struct io_uring_zcrx_area_reg *area_reg);
+void io_zcrx_kmem_release(struct io_zcrx_area *area);
+int io_zcrx_kmem_init_area(struct io_zcrx_area *area);
+void io_zcrx_kmem_free_area(struct io_zcrx_area *area);
+void io_zcrx_kmem_close(struct io_zcrx_area *area);
+int io_zcrx_kmem_map(struct io_zcrx_ifq *ifq, struct device *dev);
+void io_zcrx_kmem_unmap(struct io_zcrx_ifq *ifq, struct io_zcrx_area *area);
+void io_zcrx_kmem_return_slot(struct io_zcrx_area *area, u32 idx);
+void io_zcrx_kmem_park_slot(struct page_pool *pp, struct io_zcrx_area *area,
+			    u32 idx);
+int io_zcrx_maio_gc_quarantine_begin(struct io_zcrx_ifq *ifq,
+				     struct page *page, struct io_zcrx_gc_token *token);
+int io_zcrx_maio_gc_quarantine_end(struct io_zcrx_gc_token *token);
+int io_zcrx_maio_gc_quarantine_abort(struct io_zcrx_gc_token *token);
+int io_zcrx_maio_gc_complete(struct io_zcrx_gc_token *token);
+int io_zcrx_maio_gc_recycle_epoch(struct io_zcrx_ifq *ifq,
+				  struct page *page, u64 *epoch);
+void io_zcrx_maio_gc_reclaim(struct io_zcrx_ifq *ifq);
+bool io_zcrx_kmem_lookup(const struct io_zcrx_area *area,
+			 const struct page *page, u32 *slot);
+netmem_ref io_pp_maio_alloc_netmems(struct page_pool *pp, gfp_t gfp);
+bool io_pp_maio_release_netmem(struct page_pool *pp, netmem_ref netmem);
+int io_pp_maio_init(struct page_pool *pp);
+
+/*
+ * The interface of a MAIO instance for in-kernel users, for example the
+ * opaque stores. The contracts are in zcrx_maio.c.
+ */
+struct io_zcrx_ifq *io_zcrx_maio_get(struct io_ring_ctx *ctx, u32 zcrx_id);
+void io_zcrx_maio_put(struct io_zcrx_ifq *ifq);
+bool io_zcrx_maio_page_off(struct io_zcrx_ifq *ifq, struct page *page,
+			   u64 *area_off);
+void io_zcrx_maio_page_get(struct io_zcrx_ifq *ifq, struct page *page);
+void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq, struct page *page);
+struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq, u64 *area_off);
+bool io_zcrx_maio_page_owned(struct io_zcrx_ifq *ifq, struct page *page);
+bool io_zcrx_maio_pool_area_page(struct page *page);
+
 #else
+static inline struct io_zcrx_ifq *io_zcrx_maio_get(struct io_ring_ctx *ctx,
+						   u32 zcrx_id)
+{
+	return NULL;
+}
+
+static inline void io_zcrx_maio_put(struct io_zcrx_ifq *ifq)
+{
+}
+
+static inline bool io_zcrx_maio_page_off(struct io_zcrx_ifq *ifq,
+					 struct page *page, u64 *area_off)
+{
+	return false;
+}
+
+static inline void io_zcrx_maio_page_get(struct io_zcrx_ifq *ifq,
+					 struct page *page)
+{
+}
+
+static inline void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq,
+					 struct page *page)
+{
+}
+
+static inline struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq,
+						  u64 *area_off)
+{
+	return NULL;
+}
+
+static inline bool io_zcrx_maio_page_owned(struct io_zcrx_ifq *ifq,
+					   struct page *page)
+{
+	return false;
+}
+
+static inline bool io_zcrx_maio_pool_area_page(struct page *page)
+{
+	return false;
+}
+
 static inline int io_register_zcrx(struct io_ring_ctx *ctx,
 				   struct io_uring_zcrx_ifq_reg __user *arg)
 {
 	return -EOPNOTSUPP;
 }
+
 static inline void io_unregister_zcrx(struct io_ring_ctx *ctx)
 {
 }
+
 static inline void io_terminate_zcrx(struct io_ring_ctx *ctx)
 {
 }
+
 static inline int io_zcrx_recv(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 			       struct socket *sock, unsigned int flags,
 			       unsigned issue_flags, unsigned int *len)
 {
 	return -EOPNOTSUPP;
 }
+
 static inline struct io_mapped_region *io_zcrx_get_region(struct io_ring_ctx *ctx,
 							  unsigned int id)
 {
 	return NULL;
 }
+
+static inline struct io_mapped_region *io_zcrx_get_area_region(struct io_ring_ctx *ctx,
+							       unsigned int id)
+{
+	return NULL;
+}
+
 static inline int io_zcrx_ctrl(struct io_ring_ctx *ctx,
 				void __user *arg, unsigned nr_arg)
 {

@@ -259,6 +259,18 @@ attribute-sets:
       -
         name: recycle-released-refcnt
         type: uint
+      -
+        name: alloc-mag
+        type: uint
+      -
+        name: alloc-depot
+        type: uint
+      -
+        name: recycle-mag
+        type: uint
+      -
+        name: recycle-mag-spill
+        type: uint
 
   -
     name: napi
@@ -724,6 +736,10 @@ operations:
             - recycle-ring
             - recycle-ring-full
             - recycle-released-refcnt
+            - alloc-mag
+            - alloc-depot
+            - recycle-mag
+            - recycle-mag-spill
       dump:
         request:
           attributes:

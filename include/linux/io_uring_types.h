@@ -332,6 +332,8 @@ enum {
 
 struct iou_ctx {};
 
+struct io_opaque_req_pool;
+
 struct io_ring_ctx {
 	/* const or read-mostly hot data */
 	struct {
@@ -415,6 +417,9 @@ struct io_ring_ctx {
 		struct io_alloc_cache	netmsg_cache;
 		struct io_alloc_cache	rw_cache;
 		struct io_alloc_cache	cmd_cache;
+#ifdef CONFIG_IO_URING_OPAQUE_OBJ
+		struct io_opaque_req_pool *opaque_reqs;
+#endif
 
 		int (*loop_step)(struct iou_ctx *,
 				 struct iou_loop_params *);
@@ -424,6 +429,9 @@ struct io_ring_ctx {
 		 * ->uring_cmd() by io_uring_cmd_insert_cancelable()
 		 */
 		struct hlist_head	cancelable_uring_cmd;
+#ifdef CONFIG_IO_URING_OPAQUE_OBJ
+		struct list_head	opaque_waits;
+#endif
 		/*
 		 * For Hybrid IOPOLL, runtime in hybrid polling, without
 		 * scheduling time
@@ -494,6 +502,14 @@ struct io_ring_ctx {
 
 	/* Stores zcrx object pointers of type struct io_zcrx_ifq */
 	struct xarray			zcrx_ctxs;
+#ifdef CONFIG_IO_URING_OPAQUE_OBJ
+	struct xarray			opaque_stores;
+	/* Same IDs, setup-owned magazine contexts; protected by uring_lock. */
+	struct xarray			opaque_registrations;
+	/* Lazy ring-local RX identity state, protected by uring_lock. */
+	struct io_opaque_rx_ids		*opaque_rx_ids;
+	bool				opaque_stores_dying;
+#endif
 
 	/* Used for accounting references on pages in registered buffers */
 	struct xarray		hpage_acct;

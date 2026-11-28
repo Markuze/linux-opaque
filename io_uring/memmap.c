@@ -14,6 +14,7 @@
 #include "kbuf.h"
 #include "rsrc.h"
 #include "zcrx.h"
+#include "opaque.h"
 
 static bool io_mem_alloc_compound(struct page **pages, int nr_pages,
 				  size_t size, gfp_t gfp,
@@ -103,6 +104,15 @@ enum {
 	IO_REGION_F_SINGLE_REF			= 4,
 };
 
+/* The number of pages that io_create_region() charged to the user for @mr. */
+unsigned long io_region_nr_accounted(struct io_mapped_region *mr)
+{
+	/* a compound region was accounted for the whole allocation */
+	if (mr->flags & IO_REGION_F_SINGLE_REF)
+		return 1UL << get_order(io_region_size(mr));
+	return mr->nr_pages;
+}
+
 void io_free_region(struct user_struct *user, struct io_mapped_region *mr)
 {
 	if (mr->pages) {
@@ -120,15 +130,8 @@ void io_free_region(struct user_struct *user, struct io_mapped_region *mr)
 	}
 	if ((mr->flags & IO_REGION_F_VMAP) && mr->ptr)
 		vunmap(mr->ptr);
-	if (mr->nr_pages && user) {
-		unsigned long nr_accounted = mr->nr_pages;
-
-		/* a compound region was accounted for the whole allocation */
-		if (mr->flags & IO_REGION_F_SINGLE_REF)
-			nr_accounted = 1UL << get_order(io_region_size(mr));
-
-		__io_unaccount_mem(user, nr_accounted);
-	}
+	if (mr->nr_pages && user)
+		__io_unaccount_mem(user, io_region_nr_accounted(mr));
 
 	memset(mr, 0, sizeof(*mr));
 }
@@ -264,9 +267,12 @@ out_free:
 static struct io_mapped_region *io_mmap_get_region(struct io_ring_ctx *ctx,
 						   loff_t pgoff)
 {
-	loff_t offset = pgoff << PAGE_SHIFT;
+	u64 offset;
 	unsigned int id;
 
+	if ((u64)pgoff > (U64_MAX >> PAGE_SHIFT))
+		return NULL;
+	offset = (u64)pgoff << PAGE_SHIFT;
 
 	switch (offset & IORING_OFF_MMAP_MASK) {
 	case IORING_OFF_SQ_RING:
@@ -280,8 +286,20 @@ static struct io_mapped_region *io_mmap_get_region(struct io_ring_ctx *ctx,
 	case IORING_MAP_OFF_PARAM_REGION:
 		return &ctx->param_region;
 	case IORING_MAP_OFF_ZCRX_REGION:
-		id = (offset & ~IORING_OFF_MMAP_MASK) >> IORING_OFF_ZCRX_SHIFT;
+		if (!io_zcrx_mmap_id(offset, &id))
+			return NULL;
 		return io_zcrx_get_region(ctx, id);
+	case IORING_MAP_OFF_ZCRX_AREA:
+		if (!io_zcrx_mmap_id(offset, &id))
+			return NULL;
+		return io_zcrx_get_area_region(ctx, id);
+	case IORING_MAP_OFF_OPAQUE_RX:
+	case IORING_MAP_OFF_OPAQUE_RX_ACK:
+		if (offset & ((1U << IORING_OFF_OPAQUE_RX_SHIFT) - 1))
+			return NULL;
+		id = (offset & ~IORING_OFF_MMAP_MASK) >> IORING_OFF_OPAQUE_RX_SHIFT;
+		return io_opaque_rx_region(ctx, id,
+			(offset & IORING_OFF_MMAP_MASK) == IORING_MAP_OFF_OPAQUE_RX_ACK);
 	}
 	return NULL;
 }
@@ -323,6 +341,22 @@ static int io_region_mmap(struct io_ring_ctx *ctx,
 	return vm_insert_pages(vma, vma->vm_start, mr->pages, &nr_pages);
 }
 
+int io_opaque_rx_mmap_prepare(struct vm_area_struct *vma,
+			      struct io_mapped_region *region, bool ack)
+{
+	if (!ack && vma->vm_flags & VM_WRITE)
+		return -EACCES;
+	if (!(vma->vm_flags & VM_SHARED) || vma->vm_flags & VM_EXEC)
+		return -EACCES;
+	if (vma->vm_end - vma->vm_start != io_region_size(region))
+		return -EINVAL;
+	if (!ack)
+		vm_flags_clear(vma, VM_MAYWRITE);
+	vm_flags_clear(vma, VM_MAYEXEC);
+	vm_flags_set(vma, VM_DONTDUMP | VM_DONTCOPY);
+	return 0;
+}
+
 __cold int io_uring_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct io_ring_ctx *ctx = file->private_data;
@@ -342,6 +376,28 @@ __cold int io_uring_mmap(struct file *file, struct vm_area_struct *vma)
 	case IORING_OFF_SQ_RING:
 	case IORING_OFF_CQ_RING:
 		page_limit = (sz + PAGE_SIZE - 1) >> PAGE_SHIFT;
+		break;
+	case IORING_MAP_OFF_ZCRX_AREA:
+		/*
+		 * The pages belong to the kernel and the area. A private
+		 * mapping would copy a page on the first write. Mappings
+		 * must not be inherited by a child and must stay out of
+		 * core dumps.
+		 */
+		if (!(vma->vm_flags & VM_SHARED))
+			return -EINVAL;
+		vm_flags_set(vma, VM_DONTDUMP | VM_DONTCOPY);
+		break;
+	case IORING_MAP_OFF_OPAQUE_RX:
+	case IORING_MAP_OFF_OPAQUE_RX_ACK:
+		region = io_mmap_get_region(ctx, vma->vm_pgoff);
+		{
+			int ret = io_opaque_rx_mmap_prepare(vma, region,
+				(offset & IORING_OFF_MMAP_MASK) == IORING_MAP_OFF_OPAQUE_RX_ACK);
+
+			if (ret)
+				return ret;
+		}
 		break;
 	}
 

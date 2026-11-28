@@ -4917,6 +4917,8 @@ static enum skb_drop_reason tcp_sequence(const struct sock *sk,
 
 void tcp_done_with_error(struct sock *sk, int err)
 {
+	if (err)
+		sock_rx_owner_error(sk, -err);
 	/* This barrier is coupled with smp_rmb() in tcp_poll() */
 	WRITE_ONCE(sk->sk_err, err);
 	smp_wmb();
@@ -5689,6 +5691,7 @@ err:
 
 void tcp_data_ready(struct sock *sk)
 {
+	sock_rx_owner_data_ready(sk);
 	if (tcp_epollin_ready(sk, sk->sk_rcvlowat) || sock_flag(sk, SOCK_DONE))
 		READ_ONCE(sk->sk_data_ready)(sk);
 }

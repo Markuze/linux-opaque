@@ -649,6 +649,8 @@ int __inet_stream_connect(struct socket *sock, struct sockaddr_unsized *uaddr,
 			return -EINVAL;
 
 		if (uaddr->sa_family == AF_UNSPEC) {
+			if (sock_rx_owned(sk))
+				return -EBUSY;
 			sk->sk_disconnects++;
 			err = sk->sk_prot->disconnect(sk, flags);
 			sock->state = err ? SS_DISCONNECTING : SS_UNCONNECTED;
@@ -676,6 +678,9 @@ int __inet_stream_connect(struct socket *sock, struct sockaddr_unsized *uaddr,
 		err = -EISCONN;
 		if (sk->sk_state != TCP_CLOSE)
 			goto out;
+
+		if (sock_rx_owned(sk))
+			return -EBUSY;
 
 		if (BPF_CGROUP_PRE_CONNECT_ENABLED(sk)) {
 			err = sk->sk_prot->pre_connect(sk, uaddr, addr_len);
@@ -740,6 +745,7 @@ out:
 
 sock_error:
 	err = sock_error(sk) ? : -ECONNABORTED;
+	sock_rx_owner_error(sk, err);
 	sock->state = SS_UNCONNECTED;
 	sk->sk_disconnects++;
 	if (sk->sk_prot->disconnect(sk, flags))

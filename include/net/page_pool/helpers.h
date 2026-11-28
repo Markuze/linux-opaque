@@ -506,6 +506,66 @@ static inline void page_pool_nid_changed(struct page_pool *pool, int new_nid)
 }
 
 /**
+ * page_pool_page_is_quiet() - tell whether only a provider and its mappings hold a page
+ * @page: a page of a memory provider of readable pages, not part of a compound page
+ *
+ * Return true if no one outside the provider holds a reference to the page.
+ * The provider holds one reference. Each PTE of a user mapping holds one
+ * reference and one map count. Every other reference belongs to an outsider,
+ * for example a socket buffer in a transmit queue or a pinned user buffer. The
+ * provider must not hand the page to a device while an outsider holds it.
+ *
+ * The function reads the map count, the reference count, the map count and
+ * the reference count again. It returns true only if both pairs agree and the
+ * reference count is one above the map count. The kernel takes the reference
+ * of a PTE before it raises the map count, and it lowers the map count before
+ * it drops the reference. The reads are ordered to match. A single mmap() or
+ * munmap() step between the reads changes one of the four values in a way that
+ * the checks see, so the function returns false. A false result is harmless:
+ * the caller keeps the page away from the device and asks again later. A false
+ * "quiet" would let a device write a page that an outsider still reads, and the
+ * checks exclude it.
+ *
+ * Every PTE of such a page belongs to a mapping that the provider made, so the
+ * count is exact. The kernel maps the page nowhere else: TCP_ZEROCOPY_RECEIVE
+ * copies it, see net_mp_page_nomap(), and fork() does not copy the mapping.
+ */
+/*
+ * Snapshot only: @owned_refs must be an exact count of the caller's ordinary
+ * folio references. Pool references live in pp_ref_count and must not be
+ * included. This observation by itself does not reserve the page or prevent
+ * another holder from acquiring a reference; callers must separately prove
+ * ownership and serialize the transition before making a recycling decision.
+ */
+static inline bool page_pool_page_is_quiet_except(struct page *page,
+						 unsigned int owned_refs)
+{
+	struct folio *folio = page_folio(page);
+	int mapped, refs;
+
+	mapped = folio_mapcount(folio);
+	/* Read the map count before the reference count, see above. */
+	smp_rmb();
+	refs = folio_ref_count(folio);
+	/* Read the reference count before the second map count. */
+	smp_rmb();
+	if (mapped != folio_mapcount(folio))
+		return false;
+	/* Read the second map count before the second reference count. */
+	smp_rmb();
+	if (refs != folio_ref_count(folio))
+		return false;
+	if (refs <= 0 || mapped < 0 || refs <= mapped)
+		return false;
+	return (unsigned int)(refs - mapped - 1) == owned_refs;
+}
+
+static inline bool page_pool_page_is_quiet(struct page *page)
+{
+	return page_pool_page_is_quiet_except(page, 0);
+}
+
+/**
  * page_pool_is_unreadable() - will allocated buffers be unreadable for the CPU
  * @pool: queried page pool
  *
@@ -513,13 +573,15 @@ static inline void page_pool_nid_changed(struct page_pool *pool, int new_nid)
  * kernel. This will only be the case if user space bound a memory provider (mp)
  * which returns unreadable memory to the queue served by the page pool.
  * If %PP_FLAG_ALLOW_UNREADABLE_NETMEM was set but there is no mp bound
- * this helper will return false. See also netif_rxq_has_unreadable_mp().
+ * this helper will return false. A provider that hands out readable pages
+ * (%PP_MP_F_READABLE) does not make the pool unreadable.
+ * See also netif_rxq_has_unreadable_mp().
  *
  * Return: true if memory allocated by the page pool may be unreadable
  */
 static inline bool page_pool_is_unreadable(struct page_pool *pool)
 {
-	return !!pool->mp_ops;
+	return pool->mp_ops && !pool->mp_readable;
 }
 
 #endif /* _NET_PAGE_POOL_HELPERS_H */

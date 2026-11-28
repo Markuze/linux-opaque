@@ -5,11 +5,13 @@
  *	Copyright (C) 2016 Red Hat, Inc.
  */
 
+#include <linux/cpu.h>
 #include <linux/error-injection.h>
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/device.h>
+#include <linux/workqueue.h>
 
 #include <net/netdev_lock.h>
 #include <net/netdev_rx_queue.h>
@@ -69,6 +71,10 @@ static const char pp_stats[][ETH_GSTRING_LEN] = {
 	"rx_pp_recycle_ring",
 	"rx_pp_recycle_ring_full",
 	"rx_pp_recycle_released_ref",
+	"rx_pp_alloc_mag",
+	"rx_pp_alloc_depot",
+	"rx_pp_recycle_mag",
+	"rx_pp_recycle_mag_spill",
 };
 
 /**
@@ -97,6 +103,8 @@ void page_pool_get_stats(const struct page_pool *pool,
 	stats->alloc_stats.empty += pool->alloc_stats.empty;
 	stats->alloc_stats.refill += pool->alloc_stats.refill;
 	stats->alloc_stats.waive += pool->alloc_stats.waive;
+	stats->alloc_stats.mag += pool->alloc_stats.mag;
+	stats->alloc_stats.depot += pool->alloc_stats.depot;
 
 	for_each_possible_cpu(cpu) {
 		const struct page_pool_recycle_stats *pcpu =
@@ -107,6 +115,8 @@ void page_pool_get_stats(const struct page_pool *pool,
 		stats->recycle_stats.ring += pcpu->ring;
 		stats->recycle_stats.ring_full += pcpu->ring_full;
 		stats->recycle_stats.released_refcnt += pcpu->released_refcnt;
+		stats->recycle_stats.mag += pcpu->mag;
+		stats->recycle_stats.mag_spill += pcpu->mag_spill;
 	}
 }
 EXPORT_SYMBOL(page_pool_get_stats);
@@ -145,6 +155,10 @@ u64 *page_pool_ethtool_stats_get(u64 *data, const void *stats)
 	*data++ = pool_stats->recycle_stats.ring;
 	*data++ = pool_stats->recycle_stats.ring_full;
 	*data++ = pool_stats->recycle_stats.released_refcnt;
+	*data++ = pool_stats->alloc_stats.mag;
+	*data++ = pool_stats->alloc_stats.depot;
+	*data++ = pool_stats->recycle_stats.mag;
+	*data++ = pool_stats->recycle_stats.mag_spill;
 
 	return data;
 }
@@ -186,6 +200,255 @@ static void page_pool_struct_check(void)
 	CACHELINE_ASSERT_GROUP_MEMBER(struct page_pool, frag, frag_offset);
 	CACHELINE_ASSERT_GROUP_SIZE(struct page_pool, frag,
 				    PAGE_POOL_FRAG_GROUP_ALIGN);
+}
+
+/* Magazines
+ *
+ * A page that is returned outside the NAPI context cannot go to the alloc
+ * cache, and it should not take the lock of the ptr_ring for each page. It goes
+ * to a magazine of the returning CPU instead, as the free objects of a slab
+ * cache go to the per-CPU sheaves of SLUB. Each CPU has two magazines of
+ * PP_MAG_SIZE netmems, protected by its own
+ * local_lock_nested_bh(). Pages enter @loaded and leave it on the same CPU
+ * without any other lock or atomic operation.
+ *
+ * The depot holds the magazines that no CPU has, under one spinlock. A CPU
+ * touches it when it cannot return a page or take one without it: both its
+ * magazines are full on a return, or both are empty on an allocation. Then it
+ * exchanges one magazine, so that the lock is taken once for PP_MAG_SIZE
+ * pages. The whole cache has at most (ceil(N/M) + 1 + 2P) * M slots,
+ * where N is ring_qsize, M is PP_MAG_SIZE and P is possible CPUs. A return
+ * that cannot use its local pair or exchange with the depot takes the ring.
+ *
+ * The allocation side takes one page per refill. A page enters a magazine
+ * under the same conditions as the ring: the last holder has returned it and
+ * nobody else holds a reference.
+ */
+
+static void page_pool_return_netmem(struct page_pool *pool, netmem_ref netmem);
+static void page_pool_recycle_ring_bulk(struct page_pool *pool,
+					netmem_ref *bulk, u32 bulk_len);
+
+/* The pair of the running CPU is protected like napi_alloc_cache and the
+ * system page pool: BH is off, which keeps this CPU and the softirqs away, and
+ * the nested lock tells lockdep and is a real lock on PREEMPT_RT.
+ * BH protection not needed if current is softirq, as for the producer lock.
+ */
+static bool page_pool_mag_lock(struct page_pool *pool)
+	__acquires(&pool->mag->bh_lock)
+{
+	bool in_softirq = in_softirq();
+
+	if (!in_softirq)
+		local_bh_disable();
+	local_lock_nested_bh(&pool->mag->bh_lock);
+
+	return in_softirq;
+}
+
+static void page_pool_mag_unlock(struct page_pool *pool, bool in_softirq)
+	__releases(&pool->mag->bh_lock)
+{
+	local_unlock_nested_bh(&pool->mag->bh_lock);
+	if (!in_softirq)
+		local_bh_enable();
+}
+
+/* A cached page may be returned only after leaving magazine locks. */
+static void page_pool_return_cached(struct page_pool *pool, netmem_ref netmem)
+{
+	if (!pool->mp_readable && netmem_ref_count(netmem) != 1)
+		pr_crit("%s() page_pool refcnt %d violation\n", __func__,
+			netmem_ref_count(netmem));
+	page_pool_return_netmem(pool, netmem);
+}
+
+static bool page_pool_recycle_in_mag(struct page_pool *pool, netmem_ref netmem)
+{
+	struct page_pool_mag_cpu *pcp;
+	bool in_softirq, ret = false;
+
+	if (unlikely(!pool->mag || READ_ONCE(pool->mag_off)))
+		return false;
+	in_softirq = page_pool_mag_lock(pool);
+	pcp = this_cpu_ptr(pool->mag);
+	/* Recheck under the local lock so a flush cannot miss a late return. */
+	if (likely(!READ_ONCE(pool->mag_off)))
+		ret = magazine_give(&pcp->user, (__force unsigned long)netmem);
+	if (ret)
+		recycle_stat_inc(pool, mag);
+	else
+		recycle_stat_inc(pool, mag_spill);
+	page_pool_mag_unlock(pool, in_softirq);
+	return ret;
+}
+
+static noinline netmem_ref page_pool_mag_refill(struct page_pool *pool, int pref_nid)
+{
+	struct page_pool_mag_cpu *pcp;
+	unsigned long word;
+	bool in_softirq, from_depot;
+	netmem_ref netmem = 0;
+
+	if (unlikely(!pool->mag))
+		return 0;
+	in_softirq = page_pool_mag_lock(pool);
+	pcp = this_cpu_ptr(pool->mag);
+	from_depot = !magazine_local_available(&pcp->user);
+	if (magazine_take(&pcp->user, &word))
+		netmem = (__force netmem_ref)word;
+	page_pool_mag_unlock(pool, in_softirq);
+	if (!netmem)
+		return 0;
+	if (unlikely(!netmem_is_pref_nid(netmem, pref_nid))) {
+		page_pool_return_netmem(pool, netmem);
+		alloc_stat_inc(pool, waive);
+		return 0;
+	}
+	alloc_stat_inc(pool, mag);
+	if (from_depot)
+		alloc_stat_inc(pool, depot);
+	return netmem;
+}
+
+/* At most two local magazines: copy under local protection, release outside. */
+static unsigned int page_pool_mag_drain_local(struct page_pool_mag_cpu *pcp,
+					       netmem_ref *pages)
+{
+	unsigned long word;
+	unsigned int n = 0;
+
+	while (magazine_take_local(&pcp->user, &word))
+		pages[n++] = (__force netmem_ref)word;
+	return n;
+}
+
+static void page_pool_mag_release_pages(struct page_pool *pool, netmem_ref *pages,
+					unsigned int n)
+{
+	while (n)
+		page_pool_return_cached(pool, pages[--n]);
+}
+
+static void page_pool_mag_flush_work(struct work_struct *work)
+{
+	struct page_pool_mag_cpu *pcp = container_of(work, struct page_pool_mag_cpu, flush);
+	struct page_pool *pool = pcp->pool;
+	netmem_ref pages[2 * PP_MAG_SIZE];
+	unsigned int n;
+	bool in_softirq;
+
+	in_softirq = page_pool_mag_lock(pool);
+	n = page_pool_mag_drain_local(pcp, pages);
+	page_pool_mag_unlock(pool, in_softirq);
+	page_pool_mag_release_pages(pool, pages, n);
+}
+
+void page_pool_mag_cpu_dead(struct page_pool *pool, unsigned int cpu)
+{
+	struct page_pool_mag_cpu *pcp;
+	netmem_ref pages[2 * PP_MAG_SIZE];
+	unsigned int n;
+
+	if (!pool->mag)
+		return;
+	pcp = per_cpu_ptr(pool->mag, cpu);
+	/* CPUHP dead state serializes against the offline CPU's local pair. */
+	n = page_pool_mag_drain_local(pcp, pages);
+	page_pool_mag_release_pages(pool, pages, n);
+}
+
+static void page_pool_mag_flush_all(struct page_pool *pool)
+{
+	unsigned int cpu;
+
+	if (!pool->mag)
+		return;
+	cpus_read_lock();
+	for_each_possible_cpu(cpu) {
+		struct page_pool_mag_cpu *pcp = per_cpu_ptr(pool->mag, cpu);
+
+		if (cpu_online(cpu))
+			schedule_work_on(cpu, &pcp->flush);
+		else
+			page_pool_mag_cpu_dead(pool, cpu);
+	}
+	for_each_online_cpu(cpu)
+		flush_work(&per_cpu_ptr(pool->mag, cpu)->flush);
+	cpus_read_unlock();
+}
+
+static void page_pool_depot_empty(struct page_pool *pool)
+{
+	unsigned long word;
+
+	if (!pool->mag)
+		return;
+	while (magazine_take_depot(&pool->depot, &word))
+		page_pool_return_cached(pool, (__force netmem_ref)word);
+}
+
+static void page_pool_disable_magazines(struct page_pool *pool)
+{
+	WRITE_ONCE(pool->mag_off, true);
+}
+
+
+static int page_pool_mag_init(struct page_pool *pool, unsigned int ring_qsize)
+{
+	unsigned int cpu, done;
+	int err;
+
+	/* There is one system pool per possible CPU. Giving each a per-CPU
+	 * array would consume O(P^2) memory. Keep the original ptr-ring path;
+	 * remote returns need no special CPU-affinity assumption.
+	 */
+	if (pool->slow.flags & PP_FLAG_SYSTEM_POOL)
+		return 0;
+
+	pool->mag = alloc_percpu(struct page_pool_mag_cpu);
+	if (!pool->mag)
+		return -ENOMEM;
+	err = magazine_depot_init_empty(&pool->depot, ring_qsize, PP_MAG_SIZE, GFP_KERNEL);
+	if (err)
+		goto free_percpu;
+	for_each_possible_cpu(cpu) {
+		struct page_pool_mag_cpu *pcp = per_cpu_ptr(pool->mag, cpu);
+
+		memset(pcp, 0, sizeof(*pcp));
+		local_lock_init(&pcp->bh_lock);
+		INIT_WORK(&pcp->flush, page_pool_mag_flush_work);
+		pcp->pool = pool;
+		err = magazine_user_attach(&pool->depot, &pcp->user, GFP_KERNEL);
+		if (err) {
+			for_each_possible_cpu(done) {
+				if (done == cpu)
+					break;
+				magazine_user_detach(&per_cpu_ptr(pool->mag, done)->user);
+			}
+			magazine_depot_destroy(&pool->depot);
+			goto free_percpu;
+		}
+	}
+	return 0;
+free_percpu:
+	free_percpu(pool->mag);
+	pool->mag = NULL;
+	return err;
+}
+
+static void page_pool_mag_uninit(struct page_pool *pool)
+{
+	unsigned int cpu;
+
+	if (!pool->mag)
+		return;
+	for_each_possible_cpu(cpu)
+		magazine_user_detach(&per_cpu_ptr(pool->mag, cpu)->user);
+	WARN_ON_ONCE(magazine_depot_available(&pool->depot));
+	WARN_ON_ONCE(magazine_depot_destroy(&pool->depot));
+	free_percpu(pool->mag);
+	pool->mag = NULL;
 }
 
 static int page_pool_init(struct page_pool *pool,
@@ -272,16 +535,40 @@ static int page_pool_init(struct page_pool *pool,
 
 	xa_init_flags(&pool->dma_mapped, XA_FLAGS_ALLOC1);
 
-	if (pool->slow.flags & PP_FLAG_ALLOW_UNREADABLE_NETMEM) {
-		netdev_assert_locked(pool->slow.netdev);
+	err = page_pool_mag_init(pool, ring_qsize);
+	/* Recycling through the existing ring remains valid under memory pressure. */
+	if (err)
+		pool->mag = NULL;
+
+	if (pool->slow.flags & (PP_FLAG_ALLOW_UNREADABLE_NETMEM |
+				PP_FLAG_PRIVATE_HEADERS)) {
+		const struct pp_memory_provider_params *mpp;
+
+		/*
+		 * A driver can create its pools before it registers the
+		 * device, and no provider can be installed by then.
+		 */
+		netdev_assert_locked_or_invisible(pool->slow.netdev);
 		rxq = __netif_get_rx_queue(pool->slow.netdev,
 					   pool->slow.queue_idx);
-		pool->mp_priv = rxq->mp_params.mp_priv;
-		pool->mp_ops = rxq->mp_params.mp_ops;
+		mpp = &rxq->mp_params;
+
+		/* PP_FLAG_PRIVATE_HEADERS says only that no header sits in
+		 * a pool page. That is enough for a provider of readable
+		 * pages. A provider of unreadable memory needs the driver to
+		 * state PP_FLAG_ALLOW_UNREADABLE_NETMEM.
+		 */
+		if ((pool->slow.flags & PP_FLAG_ALLOW_UNREADABLE_NETMEM) ||
+		    (mpp->flags & PP_MP_F_READABLE)) {
+			pool->mp_priv = mpp->mp_priv;
+			pool->mp_ops = mpp->mp_ops;
+			pool->mp_readable = !!(mpp->flags & PP_MP_F_READABLE);
+		}
 	}
 
 	if (pool->mp_ops) {
-		if (!pool->dma_map || !pool->dma_sync) {
+		/* A provider of readable pages needs no DMA mapping. */
+		if (!pool->mp_readable && (!pool->dma_map || !pool->dma_sync)) {
 			err = -EOPNOTSUPP;
 			goto free_ptr_ring;
 		}
@@ -307,6 +594,7 @@ static int page_pool_init(struct page_pool *pool,
 	return 0;
 
 free_ptr_ring:
+	page_pool_mag_uninit(pool);
 	ptr_ring_cleanup(&pool->ring, NULL);
 	xa_destroy(&pool->dma_mapped);
 #ifdef CONFIG_PAGE_POOL_STATS
@@ -318,6 +606,7 @@ free_ptr_ring:
 
 static void page_pool_uninit(struct page_pool *pool)
 {
+	page_pool_mag_uninit(pool);
 	ptr_ring_cleanup(&pool->ring, NULL);
 	xa_destroy(&pool->dma_mapped);
 
@@ -376,19 +665,11 @@ struct page_pool *page_pool_create(const struct page_pool_params *params)
 }
 EXPORT_SYMBOL(page_pool_create);
 
-static void page_pool_return_netmem(struct page_pool *pool, netmem_ref netmem);
-
 static noinline netmem_ref page_pool_refill_alloc_cache(struct page_pool *pool)
 {
 	struct ptr_ring *r = &pool->ring;
 	netmem_ref netmem;
 	int pref_nid; /* preferred NUMA node */
-
-	/* Quicker fallback, avoid locks when ring is empty */
-	if (__ptr_ring_empty(r)) {
-		alloc_stat_inc(pool, empty);
-		return 0;
-	}
 
 	/* Softirq guarantee CPU and thus NUMA node is stable. This,
 	 * assumes CPU refilling driver RX-ring will also run RX-NAPI.
@@ -399,6 +680,17 @@ static noinline netmem_ref page_pool_refill_alloc_cache(struct page_pool *pool)
 	/* Ignore pool->p.nid setting if !CONFIG_NUMA, helps compiler */
 	pref_nid = numa_mem_id(); /* will be zero like page_to_nid() */
 #endif
+
+	/* The magazines of this CPU, and the depot behind them */
+	netmem = page_pool_mag_refill(pool, pref_nid);
+	if (netmem)
+		return netmem;
+
+	/* Quicker fallback, avoid locks when ring is empty */
+	if (__ptr_ring_empty(r)) {
+		alloc_stat_inc(pool, empty);
+		return 0;
+	}
 
 	/* Refill alloc array, but only if NUMA match */
 	do {
@@ -771,7 +1063,11 @@ static void page_pool_return_netmem(struct page_pool *pool, netmem_ref netmem)
 	put = true;
 	if (static_branch_unlikely(&page_pool_mem_providers) && pool->mp_ops)
 		put = pool->mp_ops->release_netmem(pool, netmem);
-	else
+	/* A provider that returns true leaves the netmem to the pool. It was
+	 * allocated by the pool, see net_mp_alloc_fallback(), and the pool
+	 * unmaps it.
+	 */
+	if (put)
 		__page_pool_release_netmem_dma(pool, netmem);
 
 	/* This may be the last page returned, releasing the pool, so
@@ -823,11 +1119,26 @@ static bool page_pool_recycle_in_cache(netmem_ref netmem,
 	return true;
 }
 
-static bool __page_pool_page_can_be_recycled(netmem_ref netmem)
+static bool __page_pool_page_can_be_recycled(const struct page_pool *pool,
+					     netmem_ref netmem)
 {
-	return netmem_is_net_iov(netmem) ||
-	       (page_ref_count(netmem_to_page(netmem)) == 1 &&
-		!page_is_pfmemalloc(netmem_to_page(netmem)));
+	struct page *page;
+
+	if (netmem_is_net_iov(netmem))
+		return true;
+
+	page = netmem_to_page(netmem);
+	if (page_is_pfmemalloc(page))
+		return false;
+
+	/* A provider of readable pages maps its pages into user space, and each
+	 * mapping holds a reference. The page is the pool's if nobody else
+	 * holds one.
+	 */
+	if (unlikely(pool->mp_readable))
+		return page_pool_page_is_quiet(page);
+
+	return page_ref_count(page) == 1;
 }
 
 /* If the page refcnt == 1, this will try to recycle the page.
@@ -851,7 +1162,7 @@ __page_pool_put_page(struct page_pool *pool, netmem_ref netmem,
 	 * page is NOT reusable when allocated when system is under
 	 * some pressure. (page_is_pfmemalloc)
 	 */
-	if (likely(__page_pool_page_can_be_recycled(netmem))) {
+	if (likely(__page_pool_page_can_be_recycled(pool, netmem))) {
 		/* Read barrier done in page_ref_count / READ_ONCE */
 
 		page_pool_dma_sync_for_device(pool, netmem, dma_sync_size);
@@ -917,7 +1228,10 @@ void page_pool_put_unrefed_netmem(struct page_pool *pool, netmem_ref netmem,
 
 	netmem = __page_pool_put_page(pool, netmem, dma_sync_size,
 				      allow_direct);
-	if (netmem && !page_pool_recycle_in_ring(pool, netmem)) {
+	if (!netmem || page_pool_recycle_in_mag(pool, netmem))
+		return;
+
+	if (!page_pool_recycle_in_ring(pool, netmem)) {
 		/* Cache full, fallback to free pages */
 		recycle_stat_inc(pool, ring_full);
 		page_pool_return_netmem(pool, netmem);
@@ -1041,7 +1355,7 @@ static netmem_ref page_pool_drain_frag(struct page_pool *pool,
 	if (likely(page_pool_unref_netmem(netmem, drain_count)))
 		return 0;
 
-	if (__page_pool_page_can_be_recycled(netmem)) {
+	if (__page_pool_page_can_be_recycled(pool, netmem)) {
 		page_pool_dma_sync_for_device(pool, netmem, -1);
 		return netmem;
 	}
@@ -1122,14 +1436,8 @@ static void page_pool_empty_ring(struct page_pool *pool)
 	netmem_ref netmem;
 
 	/* Empty recycle ring */
-	while ((netmem = (__force netmem_ref)ptr_ring_consume_bh(&pool->ring))) {
-		/* Verify the refcnt invariant of cached pages */
-		if (!(netmem_ref_count(netmem) == 1))
-			pr_crit("%s() page_pool refcnt %d violation\n",
-				__func__, netmem_ref_count(netmem));
-
-		page_pool_return_netmem(pool, netmem);
-	}
+	while ((netmem = (__force netmem_ref)ptr_ring_consume_bh(&pool->ring)))
+		page_pool_return_cached(pool, netmem);
 }
 
 static void __page_pool_destroy(struct page_pool *pool)
@@ -1188,8 +1496,11 @@ static void page_pool_scrub(struct page_pool *pool)
 	}
 
 	/* No more consumers should exist, but producers could still
-	 * be in-flight.
+	 * be in-flight. A return that read mag_off before it was set can put
+	 * a page into a magazine after this, and the next try finds it.
 	 */
+	page_pool_mag_flush_all(pool);
+	page_pool_depot_empty(pool);
 	page_pool_empty_ring(pool);
 }
 
@@ -1305,6 +1616,7 @@ void page_pool_destroy(struct page_pool *pool)
 		return;
 
 	page_pool_disable_direct_recycling(pool);
+	page_pool_disable_magazines(pool);
 	page_pool_free_frag(pool);
 
 	if (!page_pool_release(pool))
@@ -1361,4 +1673,62 @@ void net_mp_niov_clear_page_pool(struct net_iov *niov)
 	netmem_ref netmem = net_iov_to_netmem(niov);
 
 	page_pool_clear_pp_info(netmem);
+}
+
+/* Allocate netmem for a provider of readable pages that has none left. The
+ * pool allocates an ordinary page as it does without a provider: it maps the
+ * page for DMA if the pool maps DMA, stamps the page and counts it as held.
+ * It may fill the alloc cache with more pages of the same kind. Only the
+ * allocation side of the pool may call it, from ->alloc_netmems() with an
+ * empty alloc cache. The provider returns true from ->release_netmem() for
+ * such a page, so that the pool unmaps and frees it.
+ */
+netmem_ref net_mp_alloc_fallback(struct page_pool *pool, gfp_t gfp)
+{
+	if (WARN_ON_ONCE(!pool->mp_readable || pool->alloc.count))
+		return 0;
+
+	return __page_pool_alloc_netmems_slow(pool, gfp);
+}
+
+bool net_mp_page_set_dma_addr(struct page *page, dma_addr_t addr)
+{
+	return page_pool_set_dma_addr_netmem(page_to_netmem(page), addr);
+}
+
+/* Prepare a page that a memory provider got from the page allocator. The
+ * allocator leaves list pointers, for example LIST_POISON1, in the words that
+ * hold pp_magic and pp. Clear them, so that the page shows no pool and
+ * page_pool_set_pp_info() can stamp it later. The words hold no pool state
+ * yet, so do not check them, as net_mp_page_clear_page_pool() does: list
+ * poison sets bits of the DMA index in pp_magic.
+ */
+void net_mp_page_init(struct page *page)
+{
+	netmem_ref netmem = page_to_netmem(page);
+
+	netmem_to_nmdesc(netmem)->pp_magic = 0;
+	netmem_set_pp(netmem, NULL);
+}
+
+/* Associate a page that a memory provider owns with a page pool. Should
+ * follow with a matching net_mp_page_clear_page_pool(). Only the allocation
+ * side of the pool may call it, as for net_mp_niov_set_page_pool().
+ */
+void net_mp_page_set_page_pool(struct page_pool *pool, struct page *page)
+{
+	netmem_ref netmem = page_to_netmem(page);
+
+	page_pool_set_pp_info(pool, netmem);
+
+	pool->pages_state_hold_cnt++;
+	trace_page_pool_state_hold(pool, netmem, pool->pages_state_hold_cnt);
+}
+
+/* Disassociate a page from a page pool. Should only be used in the
+ * ->release_netmem() path.
+ */
+void net_mp_page_clear_page_pool(struct page *page)
+{
+	page_pool_clear_pp_info(page_to_netmem(page));
 }
