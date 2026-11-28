@@ -10,17 +10,27 @@
 #include <net/page_pool/types.h>
 #include <net/page_pool/helpers.h>
 #include <net/net_trackers.h>
+#include <asm/shmparam.h>
 
 #include "zcrx_diag.h"
 
 #define ZCRX_SUPPORTED_REG_FLAGS	(ZCRX_REG_IMPORT | ZCRX_REG_NODEV |\
 					 ZCRX_REG_MAIO)
 #define ZCRX_FEATURES			(ZCRX_FEATURE_RX_PAGE_SIZE |\
-					 ZCRX_FEATURE_EVENT)
+					 ZCRX_FEATURE_EVENT | ZCRX_FEATURE_MAIO_DGRAM)
 #define ZCRX_EVENT_TYPE_MASK		((1U << ZCRX_EVENT_ALLOC_FAIL) |\
 					 (1U << ZCRX_EVENT_COPY))
 
 #define IO_DMA_ATTR (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
+
+static inline bool io_zcrx_kmem_supported(void)
+{
+#ifdef SHM_COLOUR
+	return false;
+#else
+	return IS_ENABLED(CONFIG_IO_URING_ZCRX) && IS_ENABLED(CONFIG_MMU);
+#endif
+}
 
 struct io_zcrx_mem {
 	unsigned long			size;
@@ -287,6 +297,7 @@ struct io_zcrx_ifq {
 	u32				fired_notifs;
 	u64				notif_data;
 	struct zcrx_stats		*notif_stats;
+	size_t				notif_stats_size;
 };
 
 static inline void zcrx_stat_add(__u64 *p, s64 v)
@@ -318,6 +329,9 @@ void io_terminate_zcrx(struct io_ring_ctx *ctx);
 int io_zcrx_recv(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 		 struct socket *sock, unsigned int flags,
 		 unsigned issue_flags, unsigned int *len);
+int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
+		       struct socket *sock, unsigned long metadata, unsigned int limit);
+int io_zcrx_dgram_prep(struct io_kiocb *req);
 struct io_mapped_region *io_zcrx_get_region(struct io_ring_ctx *ctx,
 					    unsigned int id);
 struct io_mapped_region *io_zcrx_get_area_region(struct io_ring_ctx *ctx,
@@ -432,6 +446,18 @@ static inline void io_terminate_zcrx(struct io_ring_ctx *ctx)
 static inline int io_zcrx_recv(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 			       struct socket *sock, unsigned int flags,
 			       unsigned issue_flags, unsigned int *len)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
+				     struct socket *sock, unsigned long metadata,
+				     unsigned int limit)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int io_zcrx_dgram_prep(struct io_kiocb *req)
 {
 	return -EOPNOTSUPP;
 }

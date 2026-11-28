@@ -456,9 +456,24 @@ Four counters in ``struct zcrx_stats`` follow ``copy_count`` and
 * ``exhaust_count``: episodes.
 
 The structure grows only at the end. ``IO_URING_QUERY_ZCRX_EVENT`` reports
-the full size, 48 bytes. A MAIO registration needs that much room at
-``stats_offset`` in the refill ring region. Other registrations retain the
-original 16-byte ``copy_count`` and ``copy_bytes`` prefix.
+the maximum supported size: 104 bytes when MAIO is available, otherwise 16.
+It is not the required registration size. With ``stats_size == 0`` in
+``zcrx_event_desc``, a MAIO registration uses the original 48-byte prefix;
+other registrations use the original 16-byte ``copy_count`` / ``copy_bytes``
+prefix. An explicit capacity must cover the applicable prefix and be a multiple
+of eight. The kernel validates and zeroes only the smaller of that capacity and
+104 bytes at ``stats_offset``; bytes beyond this writable prefix are untouched.
+Without ``ZCRX_EVENT_DESC_FLAG_STATS``, offset and capacity must both be zero.
+
+The seven UDP counters occupy offsets 48 through 103 in this same structure.
+Each counter is updated only if its complete eight bytes fit in the admitted
+capacity and ``CONFIG_IO_URING_ZCRX_MAIO_DIAG`` is enabled. Otherwise the
+admitted tail stays zero: unsupported diagnostic data, not measured zeros.
+MAIO statistics writers share the provider allocation lock. Userspace snapshots
+are not atomic multi-counter snapshots; read after quiescing the instance.
+Existing ordinary receive copy counts and COPY events retain their
+successfully queued fallback-CQE semantics. The new UDP descriptor path
+accounts its positive copy calls; it does not change ordinary receive writers.
 
 Page states
 -----------

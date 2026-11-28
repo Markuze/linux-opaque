@@ -27,14 +27,15 @@ config IO_URING_ZCRX_MAIO_DIAG
 	  they do not change the slot allocator or fallback policy.
 
 config IO_URING_OPAQUE_OBJ
-	bool "io_uring opaque TCP payload objects"
+	bool "io_uring opaque TCP payload and UDP datagram objects"
 	default n
 	depends on IO_URING && INET
 	select SOCK_RX_OWNER
 	select IRQ_WORK
 	help
-	  Retain immutable TCP payloads as kernel-resident objects that can
-	  be inspected, transmitted and compacted through io_uring. No network
+	  Retain TCP payloads and one-shot UDP datagrams as kernel-resident objects
+	  that can be inspected and transmitted through io_uring; TCP objects can
+	  also be compacted. No network
 	  device zerocopy support or mapped receive area is required.
 	  Applications manage payload lifetime through generation handles.
 
@@ -79,6 +80,16 @@ config IO_URING_OPAQUE_ABI_KUNIT_TEST
 	  Check the current store/config/stat layouts, named-vector RX
 	  ledger layouts, reserved namespaces and original ZCRX stats prefix.
 	  These tests need no devices and add no hooks to the production paths.
+
+config IO_URING_OPAQUE_UDP_KUNIT_TEST
+	bool "Focused Opaque UDP checks"
+	depends on KUNIT=y && IO_URING_OPAQUE_OBJ && IO_URING_ZCRX && 64BIT && MMU
+	default n
+	help
+	  Check bounded datagram staging and rollback with small standalone
+	  fixtures, without historical donor suites or production hooks.
+	  Exercise empty/short/owned receive failures and a successful claim.
+	  These checks need no receive device or provider queue installation.
 
 config IO_URING_BPF_OPS
 	def_bool y

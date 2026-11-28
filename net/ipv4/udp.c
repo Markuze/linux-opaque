@@ -1268,9 +1268,11 @@ int udp_cmsg_send(struct sock *sk, struct msghdr *msg, u16 *gso_size)
 	return need_ip;
 }
 
-int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
+static int __udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len,
+			 bool *copied)
 {
-	int corkreq = udp_test_bit(CORK, sk) || msg->msg_flags & MSG_MORE;
+	bool one = copied;
+	int corkreq = !one && (udp_test_bit(CORK, sk) || msg->msg_flags & MSG_MORE);
 	DEFINE_RAW_FLEX(struct ip_options_rcu, opt_copy, opt.__data,
 			IP_OPTIONS_DATA_FIXED_SIZE);
 	DECLARE_SOCKADDR(struct sockaddr_in *, usin, msg->msg_name);
@@ -1299,7 +1301,7 @@ int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 		return -EOPNOTSUPP;
 
 	fl4 = &inet->cork.fl.u.ip4;
-	if (READ_ONCE(up->pending)) {
+	if (!one && READ_ONCE(up->pending)) {
 		/*
 		 * There are pending frames.
 		 * The socket lock must be held while it's corked.
@@ -1343,7 +1345,7 @@ int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 	}
 
 	ipcm_init_sk(&ipc, inet);
-	ipc.gso_size = READ_ONCE(up->gso_size);
+	ipc.gso_size = one ? 0 : READ_ONCE(up->gso_size);
 
 	if (msg->msg_controllen) {
 		err = udp_cmsg_send(sk, msg, &ipc.gso_size);
@@ -1473,6 +1475,17 @@ back_from_confirm:
 	if (!corkreq) {
 		struct inet_cork cork;
 
+		if (copied) {
+			unsigned int max_frags = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+
+			/* Decide before sending: never retry a partially transmitted datagram. */
+			*copied = !(msg->msg_flags & MSG_SPLICE_PAGES) ||
+				!(rt->dst.dev->features & NETIF_F_SG) ||
+				iov_iter_npages(&msg->msg_iter, max_frags + 1) > max_frags;
+			if (*copied)
+				msg->msg_flags &= ~MSG_SPLICE_PAGES;
+		}
+
 		skb = ip_make_skb(sk, fl4, ip_generic_getfrag, msg, ulen,
 				  sizeof(struct udphdr), &ipc, &rt,
 				  &cork, msg->msg_flags);
@@ -1542,7 +1555,26 @@ do_confirm:
 	err = 0;
 	goto out;
 }
+
+int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
+{
+	return __udp_sendmsg(sk, msg, len, NULL);
+}
 EXPORT_SYMBOL(udp_sendmsg);
+
+/* Independent uncorked datagram: never append to socket cork state or GSO. */
+int udp_sendmsg_one_named(struct sock *sk, struct msghdr *msg, size_t len, bool *copied)
+{
+	int ret;
+
+	if (!copied || msg->msg_flags & MSG_MORE || msg->msg_controllen)
+		return -EINVAL;
+	*copied = false;
+	ret = inet_send_prepare(sk);
+	if (ret)
+		return ret;
+	return __udp_sendmsg(sk, msg, len, copied);
+}
 
 void udp_splice_eof(struct socket *sock)
 {
@@ -1979,6 +2011,11 @@ struct sk_buff *__skb_recv_udp(struct sock *sk, unsigned int flags,
 		error = -EAGAIN;
 		do {
 			spin_lock_bh(&queue->lock);
+			if (sock_rx_owned(sk)) {
+				spin_unlock_bh(&queue->lock);
+				*err = -EBUSY;
+				return NULL;
+			}
 			skb = __skb_try_recv_from_queue(queue, flags, off, err,
 							&last);
 			if (skb) {
@@ -2027,6 +2064,104 @@ busy_check:
 	return NULL;
 }
 EXPORT_SYMBOL(__skb_recv_udp);
+
+/* Remove only the staged head; lock_sock() alone does not exclude UDP readers. */
+bool udp_zcrx_commit_skb(struct sock *sk, struct sk_buff *skb)
+{
+	struct sk_buff_head *queue = &udp_sk(sk)->reader_queue;
+	bool committed = false;
+
+	spin_lock_bh(&queue->lock);
+	if (!sock_rx_owned(sk) && skb_peek(queue) == skb) {
+		__skb_unlink(skb, queue);
+		udp_skb_destructor(sk, skb);
+		committed = true;
+	}
+	spin_unlock_bh(&queue->lock);
+	if (committed)
+		consume_skb(skb); /* queue reference, not the caller's peek */
+	return committed;
+}
+
+#ifdef CONFIG_SOCK_RX_OWNER
+int udp_read_owned_named(struct sock *sk, struct sock_rx_owner *owner,
+			 int (*build)(struct sk_buff *, void *), void *arg,
+			 struct udp_named_drops *drops)
+{
+	struct sk_buff_head *queue = &udp_sk(sk)->reader_queue;
+	struct sk_buff *skb;
+	int ret;
+
+	lockdep_assert_held(&sk->sk_lock);
+again:
+	spin_lock_bh(&queue->lock);
+	if (sk->sk_rx_owner != owner) {
+		spin_unlock_bh(&queue->lock);
+		return -EBUSY;
+	}
+	spin_lock(&sk->sk_receive_queue.lock);
+	skb_queue_splice_tail_init(&sk->sk_receive_queue, queue);
+	spin_unlock(&sk->sk_receive_queue.lock);
+	skb = skb_peek(queue);
+	if (skb)
+		skb_get(skb);
+	spin_unlock_bh(&queue->lock);
+	if (!skb)
+		return -EAGAIN;
+	if (skb_is_gso(skb))
+		ret = -EOPNOTSUPP;
+	else if (!skb_frags_readable(skb))
+		ret = -EIO;
+	else if (udp_lib_checksum_complete(skb))
+		ret = -EBADMSG;
+	else
+		ret = build(skb, arg);
+	if (ret && ret != -EBADMSG && ret != -EMSGSIZE &&
+	    ret != -EOPNOTSUPP && ret != -EIO) {
+		consume_skb(skb);
+		return ret;
+	}
+	spin_lock_bh(&queue->lock);
+	if (skb_peek(queue) != skb || sk->sk_rx_owner != owner) {
+		spin_unlock_bh(&queue->lock);
+		consume_skb(skb);
+		return -EAGAIN;
+	}
+	__skb_unlink(skb, queue);
+	udp_skb_destructor(sk, skb);
+	spin_unlock_bh(&queue->lock);
+	if (!ret) {
+		UDP_INC_STATS(sock_net(sk), UDP_MIB_INDATAGRAMS);
+		if (unlikely(READ_ONCE(udp_sk(sk)->peeking_with_offset)))
+			sk_peek_offset_bwd(sk, udp_skb_len(skb));
+	}
+	consume_skb(skb);
+	if (!ret) {
+		consume_skb(skb);
+		return 0;
+	}
+	if (ret == -EBADMSG) {
+		drops->checksum++;
+		UDP_INC_STATS(sock_net(sk), UDP_MIB_CSUMERRORS);
+		kfree_skb_reason(skb, SKB_DROP_REASON_UDP_CSUM);
+	} else if (ret == -EMSGSIZE) {
+		drops->oversize++;
+		kfree_skb_reason(skb, SKB_DROP_REASON_PKT_TOO_BIG);
+	} else if (ret == -EOPNOTSUPP) {
+		drops->gso++;
+		kfree_skb_reason(skb, SKB_DROP_REASON_SKB_BAD_GSO);
+	} else {
+		drops->unreadable++;
+		kfree_skb_reason(skb, SKB_DROP_REASON_SKB_UCOPY_FAULT);
+	}
+	UDP_INC_STATS(sock_net(sk), UDP_MIB_INERRORS);
+	udp_drops_inc(sk);
+	if (ret != -EBADMSG || drops->checksum >= 32)
+		return ret;
+	cond_resched();
+	goto again;
+}
+#endif
 
 int udp_read_skb(struct sock *sk, skb_read_actor_t recv_actor)
 {
@@ -2990,6 +3125,10 @@ int udp_lib_setsockopt(struct sock *sk, int level, int optname,
 
 	case UDP_ENCAP:
 		sockopt_lock_sock(sk);
+		if (sock_rx_owned(sk)) {
+			sockopt_release_sock(sk);
+			return -EBUSY;
+		}
 		switch (val) {
 		case 0:
 #ifdef CONFIG_XFRM
@@ -3032,6 +3171,10 @@ int udp_lib_setsockopt(struct sock *sk, int level, int optname,
 
 	case UDP_GRO:
 		sockopt_lock_sock(sk);
+		if (sock_rx_owned(sk)) {
+			sockopt_release_sock(sk);
+			return -EBUSY;
+		}
 		/* when enabling GRO, accept the related GSO packet type */
 		if (valbool)
 			udp_tunnel_encap_enable(sk);

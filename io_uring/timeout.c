@@ -16,6 +16,7 @@
 #include "cancel.h"
 #include "timeout.h"
 #include "tctx.h"
+#include "opdef.h"
 
 struct io_timeout {
 	struct file			*file;
@@ -216,12 +217,15 @@ static void io_req_tw_fail_links(struct io_tw_req tw_req, io_tw_token_t tw)
 	io_tw_lock(link->ctx, tw);
 	while (link) {
 		struct io_kiocb *nxt = link->link;
+		const struct io_cold_def *def = &io_cold_defs[link->opcode];
 		long res = -ECANCELED;
 
 		if (link->flags & REQ_F_FAIL)
 			res = link->cqe.res;
 		link->link = NULL;
 		io_req_set_res(link, res, 0);
+		if (def->fail)
+			def->fail(link);
 		io_req_task_complete((struct io_tw_req){link}, tw);
 		link = nxt;
 	}

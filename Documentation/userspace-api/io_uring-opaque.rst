@@ -1694,10 +1694,10 @@ Persistent consume-only receive
 ``IORING_OPAQUE_DISCARD_MULTISHOT`` is an ``IORING_OP_OPAQUE_OBJ`` suboperation
 selected by ``ioprio``. It does not change single-shot DISCARD.
 
-Its numeric value is **15**. Value 14 is reserved for
-``IORING_OPAQUE_RECV_DATAGRAM`` and is not implemented by this TCP-only kernel;
-submitting 14 returns EINVAL, just like an unknown suboperation. Use the
-suboperation constants from this kernel's header.
+Its numeric value is **15**. Value 14 selects the separate one-shot
+``IORING_OPAQUE_RECV_DATAGRAM`` operation for a named IPv4 UDP claim. Use the
+suboperation constants from this kernel's header; the consume-only stream
+operation remains a TCP operation.
 
 ``fd`` is -1, ``opaque_store_id`` names the local store, ``addr`` names the stream token,
 ``off`` is the initial consuming offset, and ``len`` is the positive maximum

@@ -24,6 +24,7 @@
 #include <net/page_pool/helpers.h>
 #include <net/rps.h>
 #include <net/tcp.h>
+#include <net/udp.h>
 #include <trace/events/sock.h>
 #include <uapi/linux/io_uring/opaque.h>
 
@@ -4682,7 +4683,8 @@ static struct io_opaque_req *io_opaque_capture_keep(struct io_opaque_stream *str
 {
 	struct io_opaque_req *op = io_opaque_next_decision(stream);
 
-	if (op && op->op == IORING_OPAQUE_RECV_OBJECT && stream->next >= op->offset &&
+	if (op && (op->op == IORING_OPAQUE_RECV_OBJECT ||
+		   op->op == IORING_OPAQUE_RECV_DATAGRAM) && stream->next >= op->offset &&
 	    stream->next < op->offset + op->length)
 		return op;
 	return NULL;
@@ -5193,6 +5195,8 @@ accounted:
 	if (copied) {
 		extent->backing->filled = offset + length;
 		atomic64_add(length, &stream->store->copied);
+		if (op && op->op == IORING_OPAQUE_RECV_DATAGRAM)
+			op->copied_bytes += length;
 	}
 	return length;
 }
@@ -5202,7 +5206,7 @@ accounted:
  * not 0 for a child on its frag_list.
  */
 static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buff *skb,
-				  u32 offset, u32 len, bool shared, u32 base)
+				  u32 offset, u32 len, bool shared, u32 base, bool borrowed)
 {
 	u32 consumed = 0, head = skb_headlen(skb), start = head;
 	struct io_opaque_req *keep = io_opaque_capture_keep(stream);
@@ -5217,7 +5221,8 @@ static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buf
 
 	if (dense && !io_opaque_dense_request(stream->store, keep))
 		return -EOPNOTSUPP;
-	shared |= skb_shared(skb);
+	/* A queued UDP peek adds one reference, not another payload owner. */
+	shared |= borrowed ? refcount_read(&skb->users) > 2 : skb_shared(skb);
 	copy_frags = dense || shared || skb_cloned(skb) || skb_has_shared_frag(skb);
 	if (!skb_frags_readable(skb))
 		return -EIO;
@@ -5270,7 +5275,7 @@ static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buf
 		}
 		return io_opaque_capture_part(stream, child, offset - start,
 					      min(start + child->len - offset, len),
-					      copy_frags, base + start);
+					      copy_frags, base + start, false);
 	}
 	return -EFAULT;
 copy:
@@ -5334,7 +5339,7 @@ head_done:
 static int io_opaque_capture(struct io_opaque_stream *stream, struct sk_buff *skb,
 				       u32 offset, u32 len, bool shared)
 {
-	return io_opaque_capture_part(stream, skb, offset, len, shared, 0);
+	return io_opaque_capture_part(stream, skb, offset, len, shared, 0, false);
 }
 
 /*
@@ -5457,8 +5462,12 @@ static void io_opaque_stream_close(struct io_opaque_stream *stream)
 	stream->error = -ECANCELED;
 	lock_sock(sock->sk);
 	write_lock_bh(&sock->sk->sk_callback_lock);
+	if (stream->datagram)
+		spin_lock(&udp_sk(sock->sk)->reader_queue.lock);
 	if (sock->sk->sk_rx_owner == &stream->owner)
 		WRITE_ONCE(sock->sk->sk_rx_owner, NULL);
+	if (stream->datagram)
+		spin_unlock(&udp_sk(sock->sk)->reader_queue.lock);
 	write_unlock_bh(&sock->sk->sk_callback_lock);
 	release_sock(sock->sk);
 	io_opaque_stream_extents_free(stream);
@@ -5467,6 +5476,9 @@ static void io_opaque_stream_close(struct io_opaque_stream *stream)
 	stream->undecided = 0;
 	io_opaque_stream_process(stream, NULL);
 	atomic_set(&stream->collect_ready, 1);
+	if (stream->datagram && stream->collector &&
+	    stream->collector->phase == IO_OPAQUE_ATTACH_WAIT)
+		io_opaque_queue_ready(stream->collector, -ECANCELED);
 	wake_up_interruptible_poll(sk_sleep(sock->sk), EPOLLIN | EPOLLHUP);
 	io_opaque_wake_budget(stream->store);
 }
@@ -5514,10 +5526,15 @@ static int io_opaque_attach(struct io_opaque_req *op)
 	struct socket *sock = sock_from_file(op->req->file);
 	struct io_uring_cqe cqe[2] = {};
 	bool full;
+	bool datagram = sock && sock->type == SOCK_DGRAM &&
+			sock->sk->sk_protocol == IPPROTO_UDP &&
+			sock->sk->sk_family == AF_INET;
 	u32 i;
 	int ret;
 
-	if (!sock || sock->type != SOCK_STREAM || sock->sk->sk_protocol != IPPROTO_TCP)
+	if (!sock)
+		return -EOPNOTSUPP;
+	if (!datagram && (sock->type != SOCK_STREAM || sock->sk->sk_protocol != IPPROTO_TCP))
 		return -EOPNOTSUPP;
 	/*
 	 * First COLLECT is per-connection setup, outside steady-state RUN. These
@@ -5544,12 +5561,18 @@ static int io_opaque_attach(struct io_opaque_req *op)
 	stream->decisions = RB_ROOT_CACHED;
 	stream->first = stream->last = IO_OPAQUE_CHAIN_END;
 	stream->store = store;
+	stream->datagram = datagram;
 	stream->file = get_file(op->req->file);
 	stream->hold = op->collect_flags & IORING_OPAQUE_COLLECT_F_HOLD;
 	stream->owner.actor = io_opaque_actor;
 	stream->owner.data = stream;
 	stream->owner.data_ready = io_opaque_data_ready;
 	stream->owner.error = io_opaque_receive_error;
+	if (datagram) {
+		/* UDP COLLECT holds a claim; it is not a TCP draining poll actor. */
+		stream->owner.data_ready = NULL;
+		stream->owner.error = NULL;
+	}
 	stream->collector = op;
 	stream->capture_registration = op->registration;
 	full = false;
@@ -5564,11 +5587,15 @@ static int io_opaque_attach(struct io_opaque_req *op)
 		goto unlock;
 	}
 	if (sock->sk->sk_rx_owner || sock->sk->sk_prot != sock->sk->sk_prot_creator ||
-	    tcp_sk(sock->sk)->repair || tcp_sk(sock->sk)->urg_data) {
+	    (datagram ? (udp_test_bit(GRO_ENABLED, sock->sk) ||
+			udp_test_bit(ZCRX_MAPPED, sock->sk) ||
+			udp_sk(sock->sk)->encap_type || store->maio) :
+			(tcp_sk(sock->sk)->repair || tcp_sk(sock->sk)->urg_data))) {
 		ret = -EBUSY;
 		goto unlock;
 	}
-	if (sock->sk->sk_state != TCP_ESTABLISHED && sock->sk->sk_state != TCP_CLOSE_WAIT) {
+	if (!datagram && sock->sk->sk_state != TCP_ESTABLISHED &&
+	    sock->sk->sk_state != TCP_CLOSE_WAIT) {
 		ret = -ENOTCONN;
 		goto unlock;
 	}
@@ -5600,7 +5627,11 @@ static int io_opaque_attach(struct io_opaque_req *op)
 			ret = -ENOSPC;
 			break;
 		}
+		if (datagram)
+			spin_lock(&udp_sk(sock->sk)->reader_queue.lock);
 		WRITE_ONCE(sock->sk->sk_rx_owner, &stream->owner);
+		if (datagram)
+			spin_unlock(&udp_sk(sock->sk)->reader_queue.lock);
 		write_unlock_bh(&sock->sk->sk_callback_lock);
 		slot->stream = stream;
 		io_opaque_use_slot(store->streams, i);
@@ -5863,6 +5894,7 @@ complete:
 int io_opaque_recv(struct io_kiocb *req, unsigned int issue_flags)
 {
 	struct io_opaque_req *op = req->async_data;
+	struct socket *sock = sock_from_file(req->file);
 	struct io_opaque_stream *stream;
 	read_descriptor_t desc = { .count = IO_OPAQUE_RX_BATCH };
 	struct mem_cgroup *old;
@@ -5879,8 +5911,10 @@ int io_opaque_recv(struct io_kiocb *req, unsigned int issue_flags)
 		if (ret)
 			goto out;
 	}
-	if (!(req->flags & REQ_F_POLLED) &&
-	    (op->collect_flags & IORING_RECVSEND_POLL_FIRST)) {
+	if (sock && sock->type == SOCK_DGRAM && sock->sk->sk_protocol == IPPROTO_UDP) {
+		req->flags &= ~REQ_F_APOLL_MULTISHOT;
+	} else if (!(req->flags & REQ_F_POLLED) &&
+		   (op->collect_flags & IORING_RECVSEND_POLL_FIRST)) {
 		ret = -EAGAIN;
 		goto out;
 	}
@@ -5895,6 +5929,11 @@ int io_opaque_recv(struct io_kiocb *req, unsigned int issue_flags)
 #endif
 	if (stream->closed || READ_ONCE(op->store->dead)) {
 		ret = -ECANCELED;
+		goto unlock_stream;
+	}
+	if (stream->datagram) {
+		io_opaque_wait(op, IO_OPAQUE_ATTACH_WAIT);
+		ret = IOU_ISSUE_SKIP_COMPLETE;
 		goto unlock_stream;
 	}
 	scoped_guard(spinlock, &op->store->wait_lock) {
@@ -6053,7 +6092,7 @@ int io_opaque_publish_locked(struct io_opaque_req *op, u64 *object_flags)
 	op->slot_reserved = false;
 	slot->born = jiffies;
 	slot->retry = jiffies;
-	if (!data->dense && !data->forward_only && !data->mapped &&
+	if (!data->dense && !data->forward_only && !data->mapped && !data->datagram &&
 	    (store->policy.flags & IORING_OPAQUE_POLICY_F_AUTO_COMPACT)) {
 		list_add_tail(&slot->candidate, &store->candidates);
 		queue_delayed_work(system_dfl_wq, &store->compact_work,
@@ -6223,7 +6262,7 @@ static bool io_opaque_stream_op(u16 op)
 	       op == IORING_OPAQUE_DISCARD_MULTISHOT ||
 	       op == IORING_OPAQUE_RECV_OBJECT ||
 	       op == IORING_OPAQUE_DISCARD || op == IORING_OPAQUE_STREAM_STAT ||
-	       op == IORING_OPAQUE_STREAM_CLOSE;
+	       op == IORING_OPAQUE_STREAM_CLOSE || op == IORING_OPAQUE_RECV_DATAGRAM;
 }
 
 static int
@@ -6286,7 +6325,7 @@ int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	     (cmd != IORING_OPAQUE_RECV_OBJECT ||
 	      rw_flags & ~IORING_OPAQUE_RECV_F_DENSE)) ||
 	    READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
-	    (cmd > IORING_OPAQUE_OBJECT_EXTENTS &&
+	    (cmd > IORING_OPAQUE_RECV_DATAGRAM &&
 	     cmd != IORING_OPAQUE_DISCARD_MULTISHOT) ||
 	    (req->flags & (REQ_F_CQE_SKIP | REQ_F_FIXED_FILE)))
 		return -EINVAL;
@@ -6316,6 +6355,11 @@ int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	op->offset = READ_ONCE(sqe->off);
 	op->length = READ_ONCE(sqe->len);
 	op->addr = u64_to_user_ptr(READ_ONCE(sqe->addr3));
+	if (cmd == IORING_OPAQUE_RECV_DATAGRAM) {
+		op->metadata_size = op->length;
+		return op->offset || op->length < IORING_OPAQUE_DATAGRAM_SIZE ||
+		       op->length > PAGE_SIZE || !op->addr ? -EINVAL : 0;
+	}
 	if (cmd == IORING_OPAQUE_DISCARD_MULTISHOT) {
 		io_opaque_recv_prep_creds(req);
 		return io_opaque_recv_stream_import(op);
@@ -6414,6 +6458,10 @@ static int io_opaque_resolve(struct io_opaque_req *op)
 	}
 	if (ret)
 		return ret;
+	if (op->stream && op->stream->datagram &&
+	    cmd != IORING_OPAQUE_RECV_DATAGRAM &&
+	    cmd != IORING_OPAQUE_STREAM_CLOSE && cmd != IORING_OPAQUE_STREAM_STAT)
+		return -EOPNOTSUPP;
 	if (cmd == IORING_OPAQUE_INSPECT || cmd == IORING_OPAQUE_RECV_OBJECT) {
 		op->data = io_opaque_data_new_owned(store, op->registration);
 		if (!op->data)
@@ -6679,6 +6727,134 @@ out:
 	return ret;
 }
 
+static int io_opaque_datagram_capture(struct sk_buff *skb, void *arg)
+{
+	struct io_opaque_req *op = arg;
+	struct io_opaque_store *store = op->store;
+	struct io_opaque_stream capture = {
+		.store = store, .capture_registration = op->registration,
+		.decisions = RB_ROOT_CACHED,
+	};
+	int ret;
+
+	op->length = udp_skb_len(skb);
+	if (op->length > 65507 || op->length > store->config.max_object_size ||
+	    op->length > io_opaque_rx_limit(store))
+		return -EMSGSIZE;
+	op->data = io_opaque_data_new_owned(store, op->registration);
+	if (!op->data)
+		return -ENOMEM;
+	ret = io_opaque_slot_reserve(op);
+	if (ret)
+		return ret;
+	INIT_LIST_HEAD(&capture.extents);
+	INIT_LIST_HEAD(&capture.reads);
+	op->copied_bytes = 0;
+	/* Private builder: references settle now, never stolen from the queued skb. */
+	rb_link_node(&op->decision, NULL, &capture.decisions.rb_root.rb_node);
+	rb_insert_color_cached(&op->decision, &capture.decisions, true);
+	while (capture.next < op->length) {
+		ret = io_opaque_capture_part(&capture, skb, capture.next,
+					     op->length - capture.next, false, 0, true);
+		if (ret <= 0) {
+			ret = ret ?: -ENODATA;
+			goto done;
+		}
+		capture.next += ret;
+	}
+	if (op->data->length != op->length) {
+		ret = -ENODATA;
+		goto done;
+	}
+	ret = io_opaque_vector(store, op->data, false, NULL);
+	if (!ret)
+		op->data->datagram = true;
+done:
+	RB_CLEAR_NODE(&op->decision);
+	io_opaque_block_retire(&capture);
+	return ret;
+}
+
+static int io_opaque_datagram_build(struct sk_buff *skb, void *arg)
+{
+	struct io_opaque_req *op = arg;
+	struct socket *sock = sock_from_file(op->stream->file);
+	struct sockaddr_in peer = {
+		.sin_family = AF_INET,
+		.sin_addr.s_addr = ip_hdr(skb)->saddr,
+		.sin_port = udp_hdr(skb)->source,
+	};
+	u32 peer_len = sizeof(peer);
+	struct io_uring_opaque_datagram meta = {
+		.size = sizeof(meta),
+		.peer_addr = ip_hdr(skb)->saddr,
+		.local_addr = ip_hdr(skb)->daddr,
+		.peer_port = udp_hdr(skb)->source,
+		.local_port = udp_hdr(skb)->dest,
+		.ifindex = inet_iif(skb),
+	};
+	int ret;
+
+	ret = io_opaque_datagram_capture(skb, op);
+	if (ret)
+		return ret;
+	/* Socket lock is held, as for the mapped receive's address hook. */
+	BPF_CGROUP_RUN_SA_PROG(sock->sk, (struct sockaddr *)&peer,
+			       &peer_len, CGROUP_UDP4_RECVMSG);
+	meta.peer_addr = peer.sin_addr.s_addr;
+	meta.peer_port = peer.sin_port;
+	meta.copied_bytes = op->copied_bytes;
+	meta.retained_bytes = op->length - op->copied_bytes;
+	return copy_struct_to_user(op->addr, op->metadata_size, &meta, sizeof(meta), NULL);
+}
+
+static int io_opaque_datagram_recv(struct io_opaque_req *op)
+{
+	struct io_opaque_stream *stream = op->stream;
+	struct io_uring_opaque_datagram meta;
+	struct socket *sock = sock_from_file(stream->file);
+	struct udp_named_drops drops = {};
+	struct msghdr msg = { .msg_flags = MSG_DONTWAIT };
+	struct mem_cgroup *old;
+	u32 bound = min_t(u64, 65507, min_t(u64, op->store->config.max_object_size,
+					   io_opaque_rx_limit(op->store)));
+	u64 flags = 0;
+	int ret;
+
+	if (!stream->datagram)
+		return -EOPNOTSUPP;
+	/*
+	 * The issue core installs the request credentials, not the COLLECT creator's.
+	 * Authorize this real nonblocking receive, not its metadata buffer size.
+	 */
+	ret = security_socket_recvmsg(sock, &msg, bound, MSG_DONTWAIT);
+	if (ret)
+		return ret;
+	ret = copy_struct_from_user(&meta, sizeof(meta), op->addr, op->metadata_size);
+	if (ret)
+		return ret;
+	if (meta.size != op->metadata_size || meta.reserved)
+		return -EINVAL;
+	guard(mutex)(&stream->lock);
+	if (stream->closed)
+		return -ECANCELED;
+	old = set_active_memcg(op->store->memcg);
+	lock_sock(sock->sk);
+	if (sock->sk->sk_prot != sock->sk->sk_prot_creator ||
+	    udp_test_bit(GRO_ENABLED, sock->sk) || udp_sk(sock->sk)->encap_type)
+		ret = -EOPNOTSUPP;
+	else
+		ret = udp_read_owned_named(sock->sk, &stream->owner,
+					   io_opaque_datagram_build, op, &drops);
+	release_sock(sock->sk);
+	set_active_memcg(old);
+	if (!ret)
+		ret = io_opaque_publish(op, &flags);
+	if (ret >= 0)
+		io_req_set_res32(op->req, ret, 0, op->handle, flags);
+	return ret < 0 ? ret : IOU_ISSUE_SKIP_COMPLETE;
+}
+
 static int io_opaque_create(struct io_opaque_req *op, unsigned int issue_flags)
 {
 	struct io_ring_ctx *ctx = op->req->ctx;
@@ -6749,6 +6925,13 @@ int io_opaque_issue(struct io_kiocb *req, unsigned int issue_flags)
 		break;
 	case IORING_OPAQUE_READ_OBJECT:
 		ret = io_opaque_copy(op->data, op->offset, op->length, op->addr);
+		break;
+	case IORING_OPAQUE_RECV_DATAGRAM:
+		ret = io_opaque_datagram_recv(op);
+		if (ret == IOU_ISSUE_SKIP_COMPLETE) {
+			io_ring_submit_unlock(req->ctx, issue_flags);
+			return IOU_COMPLETE;
+		}
 		break;
 	case IORING_OPAQUE_FREE:
 		spin_lock(&store->tables);
@@ -7019,7 +7202,8 @@ void io_opaque_cleanup(struct io_kiocb *req)
 	}
 	if (unlikely(op->vec))
 		io_opaque_vec_cleanup(op);
-	if (op->op == IORING_OPAQUE_CREATE || req->opcode == IORING_OP_OPAQUE_BLOCK_READ)
+	if (op->op == IORING_OPAQUE_CREATE || op->op == IORING_OPAQUE_RECV_DATAGRAM ||
+	    req->opcode == IORING_OP_OPAQUE_BLOCK_READ)
 		io_opaque_create_release(op);
 	else if (op->data)
 		io_opaque_data_put(store, op->data);
@@ -7489,6 +7673,8 @@ static void io_opaque_vec_window(struct io_opaque_req *op)
 /* The range must lie within the version. */
 static int io_opaque_send_range(const struct io_opaque_data *data, u64 off, u32 len)
 {
+	if (data->datagram)
+		return -EOPNOTSUPP;
 	if (off > data->length || len > data->length - off)
 		return -ERANGE;
 	return 0;
@@ -8036,7 +8222,8 @@ int io_opaque_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 		return -ENXIO;
 	if (store->rx)
 		return -EOPNOTSUPP;
-	if ((send_flags & ~(IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR)) ||
+	if ((send_flags & ~(IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR |
+			    IORING_OPAQUE_SEND_DATAGRAM)) ||
 	    ((send_flags & IORING_OPAQUE_SEND_LAST) && (req->flags & REQ_F_CQE_SKIP)) ||
 	    READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
 	    (msg_flags & ~(MSG_MORE | MSG_DONTWAIT)))
@@ -8073,6 +8260,20 @@ int io_opaque_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	op->msg_flags = msg_flags;
 	if (op->msg_flags & MSG_DONTWAIT)
 		req->flags |= REQ_F_NOWAIT;
+	if (send_flags & IORING_OPAQUE_SEND_DATAGRAM) {
+		if (send_flags != (IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_DATAGRAM) ||
+		    op->offset || !op->addr || !op->handle || op->length > 65507 ||
+		    (msg_flags & MSG_MORE))
+			return -EINVAL;
+		if (copy_from_user(&op->destination, op->addr, sizeof(op->destination)))
+			return -EFAULT;
+		if (op->destination.sin_family != AF_INET || !op->destination.sin_port)
+			return -EINVAL;
+		op->addr = NULL;
+		op->total_length = op->length;
+		op->resolved = true;
+		return 0;
+	}
 	if (unlikely(send_flags & IORING_OPAQUE_SEND_VECTOR)) {
 		ret = io_opaque_send_vec_prep(op);
 		if (ret)
@@ -8455,10 +8656,10 @@ static void io_opaque_tx_put(struct io_opaque_req *op)
  * shinfo, the shinfo holds the ubuf, and the ubuf holds the folios. An skb that
  * gets a shinfo of its own, by a split, a segmentation or the copy of a clone,
  * takes references on the pages for itself first and one on the ubuf. The
- * completion is not a notification that anyone waits for. The receive-path
- * copy exemption is deferred until the separate net/core review; ordinary
- * orphaning may copy these skbs in this integration slice. What the page holds
- * can change meanwhile for a store that binds an
+ * completion is not a notification that anyone waits for, so the ubuf asks not to
+ * be copied on the receive path (SKBFL_DONT_ORPHAN_RX): a packet socket, or a
+ * socket of this host, may hold the skb for as long as it likes, as it may hold a
+ * spliced page. What the page holds can change meanwhile for a store that binds an
  * instance or holds a page of one, as it can for a spliced page, and those skbs
  * say so (see the flags below).
  */
@@ -8490,7 +8691,7 @@ static void io_opaque_tx_put(struct io_opaque_req *op)
  * only when the stack must sum in software.
  */
 #define IO_OPAQUE_UBUF_FLAGS \
-	(SKBFL_ZEROCOPY_ENABLE | SKBFL_DONT_ORPHAN)
+	(SKBFL_ZEROCOPY_ENABLE | SKBFL_DONT_ORPHAN | SKBFL_DONT_ORPHAN_RX)
 
 static struct kmem_cache *io_opaque_ubuf_cache __ro_after_init;
 
@@ -9281,6 +9482,134 @@ static int io_opaque_send_security(struct socket *sock, struct msghdr *msg,
  * joins the queue before it drops the ring lock, and parks without the hook or
  * the socket.
  */
+#ifdef CONFIG_IO_URING_OPAQUE_UDP_KUNIT_TEST
+#include "opaque_udp_test.c"
+#endif
+
+static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flags)
+{
+	struct io_opaque_req *op = req->async_data;
+	struct socket *sock = sock_from_file(req->file);
+	struct bio_vec inline_bv[DIV_ROUND_UP(65507, PAGE_SIZE) + 1], *bv = inline_bv;
+	struct sockaddr_in destination = op->destination;
+	struct msghdr msg = {};
+	struct io_opaque_extent *extent;
+	struct io_opaque_data *data;
+	struct io_opaque_slot *slot;
+	u32 nr = 0, capacity = ARRAY_SIZE(inline_bv);
+	bool copied = false;
+	int ret;
+
+	io_ring_submit_lock(req->ctx, issue_flags);
+	if (!sock || sock->type != SOCK_DGRAM || sock->sk->sk_family != AF_INET ||
+	    sock->sk->sk_protocol != IPPROTO_UDP ||
+	    sock->sk->sk_prot != sock->sk->sk_prot_creator) {
+		ret = -EOPNOTSUPP;
+		goto finish;
+	}
+	if (READ_ONCE(op->store->dead)) {
+		ret = -ESHUTDOWN;
+		goto finish;
+	}
+	if (!op->consumed) {
+		spin_lock(&op->store->tables);
+		slot = io_opaque_lookup(op->store, op->handle);
+		data = slot ? io_opaque_slot_data(op->store, slot) : NULL;
+		if (!data) {
+			ret = -ESTALE;
+		} else if (!data->datagram || op->length != data->length) {
+			ret = -EINVAL;
+		} else {
+			op->data = data;
+			refcount_inc(&data->refs);
+			ret = 0;
+		}
+		spin_unlock(&op->store->tables);
+		if (ret)
+			goto finish;
+	}
+	data = op->data;
+	if (data->extent_indexed && io_opaque_chain_validate(data)) {
+		ret = -EIO;
+		goto finish;
+	}
+	if (data->nr > capacity) {
+		struct io_opaque_req_pool *pool = req->ctx->opaque_reqs;
+		unsigned long offset;
+
+		if (!pool) {
+			ret = -EMSGSIZE;
+			goto finish;
+		}
+		offset = (unsigned long)op - (unsigned long)pool->ops;
+		if (WARN_ON_ONCE(offset >= array_size(pool->nr, sizeof(*op)) ||
+				 offset % sizeof(*op))) {
+			ret = -EIO;
+			goto finish;
+		}
+		bv = pool->frames + (offset / sizeof(*op)) * IORING_OPAQUE_FRAME_MAX;
+		capacity = IORING_OPAQUE_FRAME_MAX / sizeof(*bv);
+	}
+	for (extent = io_opaque_data_first(data); extent;
+	     extent = io_opaque_data_next(data, extent)) {
+		if (nr == capacity) {
+			ret = -EMSGSIZE;
+			goto finish;
+		}
+		bvec_set_page(&bv[nr++], extent->backing->page, extent->length, extent->offset);
+	}
+	if (!op->consumed) {
+		spin_lock(&op->store->tables);
+		slot = io_opaque_lookup(op->store, op->handle);
+		if (!slot || io_opaque_slot_data(op->store, slot) != data) {
+			ret = -ESTALE;
+		} else {
+			io_opaque_detach(op->store, slot);
+			refcount_dec(&data->refs); /* request keeps its pin */
+			op->consumed = true;
+			ret = 0;
+		}
+		spin_unlock(&op->store->tables);
+		if (ret)
+			goto finish;
+	}
+	msg.msg_name = &destination;
+	msg.msg_namelen = sizeof(destination);
+	msg.msg_flags = MSG_NOSIGNAL | op->msg_flags;
+	if (!(READ_ONCE(op->store->send_ubuf_flags) & SKBFL_SHARED_FRAG))
+		msg.msg_flags |= MSG_SPLICE_PAGES;
+	if (issue_flags & IO_URING_F_NONBLOCK)
+		msg.msg_flags |= MSG_DONTWAIT;
+	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, op->length);
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	ret = io_opaque_send_security(sock, &msg, op);
+	if (!ret) {
+		ret = udp_sendmsg_one_named(sock->sk, &msg, op->length, &copied);
+		if (trace_sock_send_length_enabled())
+			trace_sock_send_length(sock->sk, ret, 0);
+	}
+	io_ring_submit_lock(req->ctx, issue_flags);
+	if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK) &&
+	    !(req->flags & REQ_F_NOWAIT)) {
+		io_ring_submit_unlock(req->ctx, issue_flags);
+		return -EAGAIN;
+	}
+	if (ret >= 0) {
+		if (WARN_ON_ONCE(ret != op->length))
+			ret = -EIO;
+		else if (copied)
+			io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+	}
+finish:
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	if (ret < 0)
+		req_set_fail(req);
+	io_req_set_res(req, ret, op->consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0);
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return IOU_COMPLETE;
+}
+
 int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 {
 	struct io_opaque_req *op = req->async_data;
@@ -9297,6 +9626,9 @@ int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 	bool body = false, splice = false, fresh = false, left, owned = false;
 	bool joined = false;
 	int ret, sec = 0;
+
+	if (op->send_flags & IORING_OPAQUE_SEND_DATAGRAM)
+		return io_opaque_datagram_send(req, issue_flags);
 
 	IO_OPAQUE_SEND_POISON(&mub);
 	IO_OPAQUE_SEND_POISON(&msg);

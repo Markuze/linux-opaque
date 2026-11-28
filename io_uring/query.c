@@ -35,8 +35,12 @@ static ssize_t io_query_zcrx(union io_query_data *data)
 {
 	struct io_uring_query_zcrx *e = &data->zcrx;
 
-	e->register_flags = ZCRX_SUPPORTED_REG_FLAGS;
-	e->area_flags = IORING_ZCRX_AREA_DMABUF | IORING_ZCRX_AREA_KERNEL;
+	e->register_flags = ZCRX_SUPPORTED_REG_FLAGS & ~ZCRX_REG_MAIO;
+	e->area_flags = IORING_ZCRX_AREA_DMABUF;
+	if (io_zcrx_kmem_supported()) {
+		e->register_flags |= ZCRX_REG_MAIO;
+		e->area_flags |= IORING_ZCRX_AREA_KERNEL;
+	}
 	e->nr_ctrl_opcodes = __ZCRX_CTRL_LAST;
 	e->rq_hdr_size = sizeof(struct zcrx_rq_hdr);
 	e->rq_hdr_alignment = L1_CACHE_BYTES;
@@ -50,7 +54,8 @@ static ssize_t io_query_zcrx_notif(union io_query_data *data)
 	struct io_uring_query_zcrx_event *e = &data->zcrx_notif;
 
 	e->event_flags = ZCRX_EVENT_TYPE_MASK;
-	e->stats_size = sizeof(struct zcrx_stats);
+	e->stats_size = io_zcrx_kmem_supported() ? sizeof(struct zcrx_stats) :
+			offsetof(struct zcrx_stats, limbo_enter);
 	e->stats_off_alignment = __alignof__(struct zcrx_stats);
 	e->__resv1 = 0;
 	memset(&e->__resv2, 0, sizeof(e->__resv2));

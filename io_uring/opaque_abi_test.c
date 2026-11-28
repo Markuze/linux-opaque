@@ -70,7 +70,20 @@ static void opaque_abi_zcrx_prefix(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, copy_count), 0UL);
 	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, copy_bytes), 8UL);
 	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, limbo_enter), 16UL);
-	KUNIT_EXPECT_EQ(test, sizeof(struct zcrx_stats), 48UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, limbo_leave), 24UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, fallback_pages), 32UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, exhaust_count), 40UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, dgram_ref_count), 48UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, dgram_ref_bytes), 56UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, dgram_drop_csum), 64UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, dgram_drop_unsupported), 72UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, dgram_drop_gso), 80UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, dgram_drop_ranges), 88UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_stats, dgram_rq_flush), 96UL);
+	KUNIT_EXPECT_EQ(test, sizeof(struct zcrx_stats), 104UL);
+	KUNIT_EXPECT_EQ(test, sizeof(struct zcrx_event_desc), 96UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_event_desc, stats_size), 24UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct zcrx_event_desc, __resv2), 32UL);
 	KUNIT_EXPECT_EQ(test, IORING_ZCRX_AREA_KERNEL, 1U << 1);
 	KUNIT_EXPECT_EQ(test, IORING_FEAT_REGBUF_TYPES, 1U << 18);
 }

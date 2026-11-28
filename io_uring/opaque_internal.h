@@ -344,6 +344,7 @@ struct io_opaque_data {
 	 */
 	u32 chunks;
 	bool dense;
+	bool datagram;
 	bool forward_only;
 	/*
 	 * Every extent is in the area of the MAIO instance of the store. Set
@@ -554,6 +555,7 @@ struct io_opaque_stream {
 	u64 need_bytes;
 	int error;
 	bool eof;
+	bool datagram;
 	bool closed;
 	/* Collection pass may not take undecided bytes off the socket. */
 	bool hold_undecided;

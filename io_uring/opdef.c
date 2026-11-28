@@ -888,6 +888,9 @@ const struct io_cold_def io_cold_defs[] = {
 	},
 	[IORING_OP_RECV_ZC] = {
 		.name			= "RECV_ZC",
+#if defined(CONFIG_NET)
+		.cleanup		= io_recvzc_cleanup,
+#endif
 	},
 	[IORING_OP_EPOLL_WAIT] = {
 		.name			= "EPOLL_WAIT",

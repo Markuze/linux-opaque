@@ -1000,7 +1000,7 @@ int io_opaque_compact_start(struct io_opaque_req *op)
 		if (!data)
 			return -ESTALE;
 		/* A dense copy would move the bytes out of the area. */
-		if (data->mapped)
+		if (data->mapped || data->datagram)
 			return -EOPNOTSUPP;
 		if (slot->compacting)
 			return -EBUSY;
@@ -1056,7 +1056,7 @@ static int io_opaque_apply_policy(struct io_opaque_store *store,
 	io_opaque_for_each_slot(store, i, slot) {
 		struct io_opaque_data *data = io_opaque_slot_data(store, slot);
 
-		if (automatic && data && !data->dense && !data->forward_only &&
+		if (automatic && data && !data->dense && !data->forward_only && !data->datagram &&
 		    !data->mapped && list_empty(&slot->candidate)) {
 			list_add_tail(&slot->candidate, &store->candidates);
 			slot->retry = jiffies;

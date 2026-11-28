@@ -442,8 +442,7 @@ enum io_uring_op {
  * IORING_SEND_VECTORIZED	If set, SEND[_ZC] will take a pointer to a io_vec
  *				to allow vectorized send operations.
  *
- * IORING_SEND_ZC_NO_RX_COPY	Reserved in this integration slice; returns -EINVAL.
- *				The following describes the deferred feature:
+ * IORING_SEND_ZC_NO_RX_COPY	Skip the receive-path fragment copy for
  *				SEND[MSG]_ZC with IORING_RECVSEND_FIXED_BUF only,
  *				any other send answers -EINVAL. The kernel copies
  *				the data of a zerocopy skb that is looped to a

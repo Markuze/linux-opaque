@@ -1639,7 +1639,7 @@ static int l2tp_validate_socket(const struct sock *sk, const struct net *net,
 	    (encap == L2TP_ENCAPTYPE_IP && sk->sk_protocol != IPPROTO_L2TP))
 		return -EPROTONOSUPPORT;
 
-	if (encap == L2TP_ENCAPTYPE_UDP && sk->sk_user_data)
+	if (encap == L2TP_ENCAPTYPE_UDP && (sk->sk_user_data || sock_rx_owned(sk)))
 		return -EBUSY;
 
 	tunnel = l2tp_sk_to_tunnel(sk);

@@ -122,15 +122,6 @@ static int io_zcrx_kmem_alloc_pages(struct page **pages, unsigned long nr_pages
  * aliases (SHM_COLOUR) would need a user mapping that matches a kernel alias
  * of the same colour, and io_uring cannot align the pages one by one.
  */
-static bool io_zcrx_kmem_supported(void)
-{
-#ifdef SHM_COLOUR
-	return false;
-#else
-	return IS_ENABLED(CONFIG_MMU);
-#endif
-}
-
 /*
  * Allocate the pages of a kernel area and account them against the locked
  * memory limit of the user, as a pinned user area is accounted.

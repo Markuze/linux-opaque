@@ -400,6 +400,7 @@ int __udp_enqueue_schedule_skb(struct sock *sk, struct sk_buff *skb);
 void udp_skb_destructor(struct sock *sk, struct sk_buff *skb);
 struct sk_buff *__skb_recv_udp(struct sock *sk, unsigned int flags, int *off,
 			       int *err);
+bool udp_zcrx_commit_skb(struct sock *sk, struct sk_buff *skb);
 static inline struct sk_buff *skb_recv_udp(struct sock *sk, unsigned int flags,
 					   int *err)
 {
@@ -413,6 +414,16 @@ bool udp_sk_rx_dst_set(struct sock *sk, struct dst_entry *dst);
 int udp_err(struct sk_buff *, u32);
 int udp_abort(struct sock *sk, int err);
 int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len);
+int udp_sendmsg_one_named(struct sock *sk, struct msghdr *msg, size_t len, bool *copied);
+#ifdef CONFIG_SOCK_RX_OWNER
+struct udp_named_drops {
+	u32 checksum, gso, oversize, unreadable;
+};
+
+int udp_read_owned_named(struct sock *sk, struct sock_rx_owner *owner,
+			 int (*build)(struct sk_buff *, void *), void *arg,
+			 struct udp_named_drops *drops);
+#endif
 INDIRECT_CALLABLE_DECLARE(int udp_recvmsg(struct sock *sk, struct msghdr *msg,
 					  size_t len, int flags));
 void udp_splice_eof(struct socket *sock);

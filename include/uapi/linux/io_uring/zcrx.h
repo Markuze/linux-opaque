@@ -10,6 +10,45 @@
 #define LINUX_IO_ZCRX_H
 
 #include <linux/types.h>
+#include <linux/socket.h>
+
+/* One-shot IPv4 UDP into MAIO; incompatible with multishot receive. */
+#define IORING_ZCRX_RECV_DGRAM	(1U << 15)
+#define IORING_ZCRX_DGRAM_MAX_RANGES 32
+#define IORING_ZCRX_DGRAM_END	(1U << 0)
+#define IORING_ZCRX_DGRAM_COPIED	(1U << 1)
+#define IORING_ZCRX_DGRAM_IN_PLACE (1U << 2)
+#define IORING_ZCRX_RANGE_COPIED	(1U << 0)
+
+struct io_uring_zcrx_dgram_range {
+	__u64 off;
+	__u32 len;
+	__u32 flags;
+};
+
+/*
+ * Output at page-aligned sqe.addr outside the MAIO area. A nonnegative terminal
+ * CQE validates the descriptor; zero is an empty datagram. len bounds payload
+ * (zero means 65507). Each range owns one refill lease, returned after the local
+ * send notification if its CQE has F_MORE, or after the send CQE otherwise.
+ * Both reserved fields are zero; this is the single descriptor layout.
+ */
+struct io_uring_zcrx_dgram {
+	__u32 size;
+	__u32 reserved0;
+	__u32 flags;
+	__u32 len;
+	__u32 nr_ranges;
+	__u32 peer_len;
+	__u32 local_len;
+	__u32 ifindex;
+	__u32 copied_bytes;
+	__u32 in_place_bytes;
+	__u64 reserved;
+	struct __kernel_sockaddr_storage peer;
+	struct __kernel_sockaddr_storage local;
+	struct io_uring_zcrx_dgram_range ranges[IORING_ZCRX_DGRAM_MAX_RANGES];
+};
 
 /* Zero copy receive refill queue entry */
 struct io_uring_zcrx_rqe {
@@ -91,6 +130,7 @@ enum zcrx_features {
 	 */
 	ZCRX_FEATURE_RX_PAGE_SIZE	= 1 << 0,
 	ZCRX_FEATURE_EVENT		= 1 << 1,
+	ZCRX_FEATURE_MAIO_DGRAM		= 1 << 2,
 };
 
 enum zcrx_event_type {
@@ -106,12 +146,12 @@ enum zcrx_event_desc_flags {
 };
 
 /*
- * The struct only grows at the end. IO_URING_QUERY_ZCRX_EVENT reports the full
- * size. ZCRX_REG_MAIO requires that much room at stats_offset; other modes
- * retain the original two-counter prefix and its registration buffer size.
+ * One append-only layout. IO_URING_QUERY_ZCRX_EVENT reports the maximum size,
+ * not the required registration size. stats_size selects the writable prefix.
+ * UDP tail counters are diagnostic-only and stay zero with MAIO_DIAG disabled.
  */
 struct zcrx_stats {
-	__u64	copy_count;	/* cumulative copy-fallback CQEs */
+	__u64	copy_count;	/* ordinary fallback CQEs; UDP descriptor copy calls */
 	__u64	copy_bytes;	/* cumulative bytes copied */
 
 	/* The counters below count the events of a ZCRX_REG_MAIO instance. */
@@ -119,6 +159,13 @@ struct zcrx_stats {
 	__u64	limbo_leave;	/* cumulative parked pages that became free again */
 	__u64	fallback_pages;	/* cumulative ordinary pages given to a pool, the area was full */
 	__u64	exhaust_count;	/* cumulative times the area ran out, see ZCRX_EVENT_ALLOC_FAIL */
+	__u64	dgram_ref_count;
+	__u64	dgram_ref_bytes;
+	__u64	dgram_drop_csum;
+	__u64	dgram_drop_unsupported;
+	__u64	dgram_drop_gso;
+	__u64	dgram_drop_ranges;
+	__u64	dgram_rq_flush;
 };
 
 struct zcrx_event_desc {
@@ -126,7 +173,14 @@ struct zcrx_event_desc {
 	__u32	type_mask;
 	__u32	flags; /* see enum zcrx_event_desc_flags */
 	__u64	stats_offset; /* offset from the beginning of refill ring region for stats */
-	__u64	__resv2[9];
+	/* Writable capacity, in bytes, aligned to 8. Zero retains the original
+	 * 16-byte prefix, or the 48-byte MAIO prefix. An explicit capacity must
+	 * cover that prefix. Only min(stats_size, sizeof(zcrx_stats)) is written;
+	 * bytes beyond it are untouched. Without ZCRX_EVENT_DESC_FLAG_STATS,
+	 * stats_size must be zero.
+	 */
+	__u64	stats_size;
+	__u64	__resv2[8];
 };
 
 /*

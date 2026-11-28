@@ -115,6 +115,7 @@ struct io_recvzc {
 	u16				flags;
 	u32				len;
 	struct io_zcrx_ifq		*ifq;
+	unsigned long			metadata;
 };
 
 static int io_sg_from_iter_iovec(struct sk_buff *skb,
@@ -1323,7 +1324,7 @@ int io_recvzc_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	struct io_recvzc *zc = io_kiocb_to_cmd(req, struct io_recvzc);
 	unsigned ifq_idx;
 
-	if (unlikely(sqe->addr2 || sqe->addr || sqe->addr3))
+	if (unlikely(sqe->addr2 || sqe->addr3))
 		return -EINVAL;
 
 	ifq_idx = READ_ONCE(sqe->zcrx_ifq_idx);
@@ -1335,6 +1336,19 @@ int io_recvzc_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	zc->flags = READ_ONCE(sqe->ioprio);
 	if (READ_ONCE(sqe->msg_flags))
 		return -EINVAL;
+	if (zc->flags & IORING_ZCRX_RECV_DGRAM) {
+		if (req->flags & (REQ_F_CQE_SKIP | REQ_F_FORCE_ASYNC))
+			return -EINVAL;
+		if (READ_ONCE(sqe->buf_index) ||
+		    (zc->flags & ~(IORING_ZCRX_RECV_DGRAM | IORING_RECVSEND_POLL_FIRST)))
+			return -EINVAL;
+		zc->metadata = READ_ONCE(sqe->addr);
+		if (!zc->metadata || !PAGE_ALIGNED(zc->metadata) || zc->len > 65507)
+			return -EINVAL;
+		return io_zcrx_dgram_prep(req);
+	}
+	if (sqe->addr)
+		return -EINVAL;
 	if (zc->flags & ~(IORING_RECVSEND_POLL_FIRST | IORING_RECV_MULTISHOT))
 		return -EINVAL;
 	/* multishot required */
@@ -1344,6 +1358,12 @@ int io_recvzc_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	req->flags |= REQ_F_APOLL_MULTISHOT;
 
 	return 0;
+}
+
+void io_recvzc_cleanup(struct io_kiocb *req)
+{
+	kfree(req->async_data);
+	req->async_data = NULL;
 }
 
 int io_recvzc(struct io_kiocb *req, unsigned int issue_flags)
@@ -1360,6 +1380,19 @@ int io_recvzc(struct io_kiocb *req, unsigned int issue_flags)
 	if (!(req->flags & REQ_F_POLLED) &&
 	    (zc->flags & IORING_RECVSEND_POLL_FIRST))
 		return -EAGAIN;
+
+	if (zc->flags & IORING_ZCRX_RECV_DGRAM) {
+		/* CQ reservation is restricted to the DEFER_TASKRUN submitter. */
+		if (issue_flags & IO_URING_F_IOWQ)
+			return -EAGAIN;
+		ret = io_zcrx_recv_dgram(req, zc->ifq, sock, zc->metadata, zc->len);
+		if (ret == -EAGAIN && !(req->flags & REQ_F_CQE_SKIP))
+			return -EAGAIN;
+		if (ret < 0 && !(req->flags & REQ_F_CQE_SKIP))
+			req_set_fail(req);
+		io_req_set_res(req, ret, 0);
+		return IOU_COMPLETE;
+	}
 
 	len = zc->len;
 	ret = io_zcrx_recv(req, zc->ifq, sock, 0, issue_flags, &zc->len);
@@ -1396,7 +1429,7 @@ void io_send_zc_cleanup(struct io_kiocb *req)
 
 #define IO_ZC_FLAGS_COMMON (IORING_RECVSEND_POLL_FIRST | IORING_RECVSEND_FIXED_BUF)
 #define IO_ZC_FLAGS_VALID  (IO_ZC_FLAGS_COMMON | IORING_SEND_ZC_REPORT_USAGE | \
-				IORING_SEND_VECTORIZED)
+				IORING_SEND_VECTORIZED | IORING_SEND_ZC_NO_RX_COPY)
 
 int io_send_zc_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 {
@@ -1437,6 +1470,20 @@ int io_send_zc_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 			nd->zc_report = true;
 			nd->zc_used = false;
 			nd->zc_copied = false;
+		}
+		/*
+		 * Skip the receive-path copy: a consumer, a packet socket for
+		 * one, may hold the skbs of this request, and with them the
+		 * pages, for as long as it likes. A registered buffer allows
+		 * that: the notification holds its node until the cqe is
+		 * posted, which is after the last skb that carries the pages,
+		 * a tap's clone included, is gone. A buffer that is not
+		 * registered is not meant to be held for long: not offered.
+		 */
+		if (zc->flags & IORING_SEND_ZC_NO_RX_COPY) {
+			if (!(zc->flags & IORING_RECVSEND_FIXED_BUF))
+				return -EINVAL;
+			io_notif_to_data(notif)->uarg.flags |= SKBFL_DONT_ORPHAN_RX;
 		}
 	}
 

@@ -4,6 +4,7 @@
 
 #include <linux/io_uring_types.h>
 #include <linux/bvec.h>
+#include <linux/in.h>
 #include <linux/rbtree.h>
 #include <linux/uio.h>
 
@@ -43,6 +44,7 @@ enum io_opaque_phase {
 	IO_OPAQUE_BUDGET_POLL,
 	IO_OPAQUE_SEND_WAIT,
 	IO_OPAQUE_COPY_WORK,
+	IO_OPAQUE_ATTACH_WAIT,
 	IO_OPAQUE_QUEUED,
 };
 
@@ -89,6 +91,8 @@ struct io_opaque_req {
 			struct rb_node decision;
 			struct list_head read;
 			u32 slot;
+			u32 copied_bytes;
+			u32 metadata_size;
 			/* Fits inside the existing SEND-sized union; no per-unit allocation. */
 			u64 recv_start;
 			u64 recv_left;
@@ -98,7 +102,10 @@ struct io_opaque_req {
 		};
 		struct {
 			struct iov_iter iter;
-			struct bio_vec window[IO_OPAQUE_SEND_WINDOW];
+			union {
+				struct bio_vec window[IO_OPAQUE_SEND_WINDOW];
+				struct sockaddr_in destination;
+			};
 			struct io_opaque_extent *cursor_extent;
 			u32 cursor_offset;
 			u32 cursor_remaining;

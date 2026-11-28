@@ -153,6 +153,11 @@ struct ovpn_socket *ovpn_socket_new(struct socket *sock, struct ovpn_peer *peer)
 	if (sk->sk_protocol == IPPROTO_UDP) {
 		u8 type = READ_ONCE(udp_sk(sk)->encap_type);
 
+		if (sock_rx_owned(sk)) {
+			ovpn_sock = ERR_PTR(-EBUSY);
+			goto sock_release;
+		}
+
 		/* socket owned by other encapsulation module */
 		if (type && type != UDP_ENCAP_OVPNINUDP) {
 			ovpn_sock = ERR_PTR(-EBUSY);

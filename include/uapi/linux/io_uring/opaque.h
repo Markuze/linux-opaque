@@ -422,6 +422,8 @@ struct io_uring_opaque_extent {
 #define IORING_OPAQUE_SEND_LAST	(1U << 0)
 /* addr points at len struct io_uring_opaque_send_entry, off is zero: one send, many ranges. */
 #define IORING_OPAQUE_SEND_VECTOR	(1U << 1)
+/* Requires LAST and a whole object; addr3 names a sockaddr_in destination. */
+#define IORING_OPAQUE_SEND_DATAGRAM (1U << 2)
 /* Entries of one vectored send, as many as SEND_ZC takes iovecs (UIO_MAXIOV). */
 #define IORING_OPAQUE_SEND_VEC_MAX	1024
 
