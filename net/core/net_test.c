@@ -1923,7 +1923,379 @@ static void alloc_skb_with_frags_test_tail(struct kunit *test)
 	kfree_skb(skb);
 }
 
+/* skb_splice_from_iter() */
+
+#include <linux/bvec.h>
+#include <linux/limits.h>
+#include <net/checksum.h>
+#include <net/hotdata.h>
+
+struct splice_basic {
+	struct kunit *test;
+	struct sk_buff *skb;
+	struct folio *folio;
+	struct folio *other;
+	void *bad;
+};
+
+/* Bits 0/1: primary/secondary pre-free mismatch; bits 2/3: post-free. */
+static unsigned int splice_basic_free_skb(struct splice_basic *c,
+					  unsigned int expected)
+{
+	struct folio **owned[] = { &c->folio, &c->other };
+	const unsigned int pages[] = { 2, 1 };
+	int refs[2], nr[2] = {};
+	unsigned int i, j, p, keep = 0;
+	unsigned int seen = 0;
+
+	if (!c->skb)
+		return 0;
+	for (j = 0; j < ARRAY_SIZE(owned); j++)
+		refs[j] = folio_ref_count(*owned[j]);
+	for (i = 0; i < skb_shinfo(c->skb)->nr_frags; i++) {
+		skb_frag_t *frag = &skb_shinfo(c->skb)->frags[i];
+		bool release = true;
+		bool known = false;
+
+		/* Slab bytes are owned until after skb cleanup, but their shared
+		 * backing page is not a sendable page reference we may put.
+		 */
+		if (skb_frag_netmem(frag) == page_to_netmem(virt_to_page(c->bad))) {
+			KUNIT_FAIL(c->test, "rejected slab fragment %u was attached", i);
+			continue;
+		}
+		for (j = 0; j < ARRAY_SIZE(owned); j++) {
+			for (p = 0; p < pages[j]; p++) {
+				if (skb_frag_netmem(frag) !=
+				    page_to_netmem(&(*owned[j])->page + p))
+					continue;
+				nr[j]++;
+				known = true;
+				release = refs[j] > 0;
+			}
+		}
+		KUNIT_EXPECT_TRUE(c->test, known);
+		/* Keep legitimate non-primary fragments for ordinary skb release. */
+		if (release)
+			skb_shinfo(c->skb)->frags[keep++] = *frag;
+	}
+	skb_shinfo(c->skb)->nr_frags = keep;
+	for (j = 0; j < ARRAY_SIZE(owned); j++) {
+		if (refs[j] != nr[j] + 1)
+			seen |= BIT(j);
+		KUNIT_EXPECT_EQ(c->test, seen & BIT(j), expected & BIT(j));
+		if (refs[j] <= 0) {
+			/* Lost lifetime: never resurrect or put a zero-ref page. */
+			*owned[j] = NULL;
+		} else if (refs[j] <= nr[j]) {
+			folio_ref_add(*owned[j], nr[j] + 1 - refs[j]);
+		}
+	}
+	kfree_skb(c->skb);
+	c->skb = NULL;
+	for (j = 0; j < ARRAY_SIZE(owned); j++) {
+		if (!*owned[j])
+			continue;
+		refs[j] = folio_ref_count(*owned[j]);
+		if (refs[j] != 1)
+			seen |= BIT(j + 2);
+		KUNIT_EXPECT_EQ(c->test, seen & BIT(j + 2), expected & BIT(j + 2));
+		/* Both folios are private and unpublished; report before repair. */
+		if (refs[j] <= 0)
+			*owned[j] = NULL;
+		else if (refs[j] > 1)
+			folio_put_refs(*owned[j], refs[j] - 1);
+	}
+	return seen;
+}
+
+static void splice_basic_release(void *data)
+{
+	struct splice_basic *c = data;
+
+	splice_basic_free_skb(c, 0);
+	if (c->folio)
+		folio_put(c->folio);
+	if (c->other)
+		folio_put(c->other);
+	kfree(c->bad);
+}
+
+static struct splice_basic *splice_basic_new(struct kunit *test)
+{
+	struct splice_basic *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->test = test;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, splice_basic_release, c), 0);
+	c->folio = folio_alloc(GFP_KERNEL | __GFP_ZERO, 1);
+	KUNIT_ASSERT_NOT_NULL(test, c->folio);
+	c->other = folio_alloc(GFP_KERNEL | __GFP_ZERO, 0);
+	KUNIT_ASSERT_NOT_NULL(test, c->other);
+	c->bad = kmalloc(16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c->bad);
+	c->skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c->skb);
+	return c;
+}
+
+static void splice_basic_iter(struct iov_iter *iter, struct bio_vec *bv,
+			      struct kvec *kv, unsigned int nr, bool bvec)
+{
+	size_t len = 0;
+	unsigned int i;
+
+	for (i = 0; i < nr; i++) {
+		kv[i].iov_base = page_address(bv[i].bv_page) + bv[i].bv_offset;
+		kv[i].iov_len = bv[i].bv_len;
+		len += bv[i].bv_len;
+	}
+	if (bvec)
+		iov_iter_bvec(iter, ITER_SOURCE, bv, nr, len);
+	else
+		iov_iter_kvec(iter, ITER_SOURCE, kv, nr, len);
+}
+
+static void splice_basic_expect_iter(struct kunit *test, struct iov_iter *iter,
+				     const struct iov_iter *want)
+{
+	KUNIT_EXPECT_EQ(test, iov_iter_count(iter), iov_iter_count(want));
+	KUNIT_EXPECT_EQ(test, iter->iov_offset, want->iov_offset);
+	KUNIT_EXPECT_EQ(test, iter->nr_segs, want->nr_segs);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    iov_iter_is_bvec(iter) ? (const void *)iter->bvec : iter->kvec,
+			    iov_iter_is_bvec(want) ? (const void *)want->bvec : want->kvec);
+}
+
+static void skb_splice_basic_append(struct kunit *test)
+{
+	unsigned int bvec;
+
+	if (IS_ENABLED(CONFIG_HIGHMEM) &&
+	    READ_ONCE(net_hotdata.sysctl_max_skb_frags) < 2)
+		kunit_skip(test, "two page-bounded fragments need two slots");
+	for (bvec = 0; bvec < 2; bvec++) {
+		struct splice_basic *c = splice_basic_new(test);
+		size_t len = PAGE_SIZE + 64, first = PAGE_SIZE - 27;
+		unsigned int nr = IS_ENABLED(CONFIG_HIGHMEM) ? 2 : 1;
+		u8 *data = folio_address(c->folio) + 17;
+		u8 *copy = kunit_kmalloc(test, len, GFP_KERNEL);
+		struct bio_vec bv[2];
+		struct iov_iter iter;
+		struct kvec kv[2];
+		size_t i;
+
+		KUNIT_ASSERT_NOT_NULL(test, copy);
+		for (i = 0; i < len; i++)
+			data[i] = (u8)(i * 13 + 7);
+		bvec_set_page(&bv[0], &c->folio->page, PAGE_SIZE - 17, 17);
+		bvec_set_page(&bv[1], folio_page(c->folio, 1), 81, 0);
+		splice_basic_iter(&iter, bv, kv, 2, bvec);
+		KUNIT_ASSERT_EQ(test, skb_splice_from_iter(c->skb, &iter, first),
+				(ssize_t)first);
+		KUNIT_EXPECT_EQ(test, iov_iter_count(&iter), len - first);
+		KUNIT_ASSERT_EQ(test, skb_splice_from_iter(c->skb, &iter, len),
+				(ssize_t)(len - first));
+		KUNIT_EXPECT_EQ(test, iov_iter_count(&iter), 0UL);
+		KUNIT_EXPECT_EQ(test, c->skb->len, (unsigned int)len);
+		KUNIT_EXPECT_EQ(test, skb_shinfo(c->skb)->nr_frags, nr);
+		KUNIT_EXPECT_EQ(test, folio_ref_count(c->folio), (int)nr + 1);
+		KUNIT_ASSERT_EQ(test, skb_copy_bits(c->skb, 0, copy, len), 0);
+		KUNIT_EXPECT_MEMEQ(test, copy, data, len);
+		KUNIT_EXPECT_EQ(test, (__force u16)csum_fold(c->skb->csum),
+				(__force u16)csum_fold(csum_partial(data, len, 0)));
+		splice_basic_free_skb(c, 0);
+		KUNIT_ASSERT_NOT_NULL(test, c->folio);
+		KUNIT_EXPECT_EQ(test, folio_ref_count(c->folio), 1);
+	}
+}
+
+static void skb_splice_basic_progress(struct kunit *test)
+{
+	unsigned int bvec;
+
+	for (bvec = 0; bvec < 2; bvec++) {
+		struct splice_basic *c = splice_basic_new(test);
+		void *bad = c->bad;
+		struct bio_vec bv[2];
+		struct iov_iter iter, expected;
+		struct kvec kv[2];
+		ssize_t ret = 0;
+
+		KUNIT_ASSERT_NOT_NULL(test, bad);
+		KUNIT_ASSERT_TRUE(test, PageSlab(virt_to_page(bad)));
+		bvec_set_page(&bv[0], &c->folio->page, PAGE_SIZE, 0);
+		splice_basic_iter(&iter, bv, kv, 1, bvec);
+		expected = iter;
+		KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 0), 0);
+		splice_basic_expect_iter(test, &iter, &expected);
+		KUNIT_EXPECT_EQ(test, c->skb->len, 0U);
+		KUNIT_EXPECT_EQ(test, folio_ref_count(c->folio), 1);
+
+		bvec_set_page(&bv[0], virt_to_page(bad), 16, offset_in_page(bad));
+		splice_basic_iter(&iter, bv, kv, 1, bvec);
+		expected = iter;
+		kunit_warning_suppress(test) {
+			ret = skb_splice_from_iter(c->skb, &iter, 16);
+		}
+		KUNIT_EXPECT_EQ(test, ret, (ssize_t)-EIO);
+		splice_basic_expect_iter(test, &iter, &expected);
+		KUNIT_ASSERT_EQ(test, skb_shinfo(c->skb)->nr_frags, 0);
+
+		bvec_set_page(&bv[0], &c->folio->page, PAGE_SIZE, 0);
+		bvec_set_page(&bv[1], virt_to_page(bad), 16, offset_in_page(bad));
+		splice_basic_iter(&iter, bv, kv, 2, bvec);
+		expected = iter;
+		iov_iter_advance(&expected, PAGE_SIZE);
+		kunit_warning_suppress(test) {
+			ret = skb_splice_from_iter(c->skb, &iter, PAGE_SIZE + 16);
+		}
+		KUNIT_EXPECT_EQ(test, ret, (ssize_t)PAGE_SIZE);
+		splice_basic_expect_iter(test, &iter, &expected);
+		KUNIT_EXPECT_EQ(test, c->skb->len, (unsigned int)PAGE_SIZE);
+		KUNIT_EXPECT_EQ(test, folio_ref_count(c->folio), 2);
+		splice_basic_free_skb(c, 0);
+		KUNIT_ASSERT_NOT_NULL(test, c->folio);
+		KUNIT_EXPECT_EQ(test, folio_ref_count(c->folio), 1);
+	}
+}
+
+/* Exercise real append/coalesce with numeric counters, not giant pages. */
+static void skb_splice_basic_accounting(struct kunit *test)
+{
+	unsigned int bvec, field;
+
+	for (bvec = 0; bvec < 2; bvec++) {
+		for (field = 0; field < 3; field++) {
+			struct splice_basic *c = splice_basic_new(test);
+			unsigned int truesize = c->skb->truesize;
+			unsigned int bound = field == 2 ? UINT_MAX : INT_MAX;
+			unsigned int *counter = field == 0 ? &c->skb->len :
+				field == 1 ? &c->skb->data_len : &c->skb->truesize;
+			struct bio_vec bv;
+			struct kvec kv;
+			struct iov_iter iter, expected;
+
+			bvec_set_page(&bv, &c->folio->page, 16, 0);
+			splice_basic_iter(&iter, &bv, &kv, 1, bvec);
+			expected = iter;
+			iov_iter_advance(&expected, 7);
+			*counter = bound - 7;
+			KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 16),
+					(ssize_t)7);
+			splice_basic_expect_iter(test, &iter, &expected);
+			KUNIT_EXPECT_EQ(test, *counter, bound);
+			KUNIT_EXPECT_EQ(test, skb_frag_size(&skb_shinfo(c->skb)->frags[0]), 7);
+			KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 16),
+					(ssize_t)-EOVERFLOW);
+			KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 0), 0);
+			splice_basic_expect_iter(test, &iter, &expected);
+			if (field != 2) {
+				*counter = bound + 1;
+				KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 16),
+						(ssize_t)-EOVERFLOW);
+				splice_basic_expect_iter(test, &iter, &expected);
+			}
+			/* Restore real accounting, then resume into the same frag. */
+			c->skb->len = 7;
+			c->skb->data_len = 7;
+			c->skb->truesize = truesize + 7;
+			*counter = bound - 3;
+			iov_iter_advance(&expected, 3);
+			KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 16),
+					(ssize_t)3);
+			splice_basic_expect_iter(test, &iter, &expected);
+			KUNIT_EXPECT_EQ(test, *counter, bound);
+			KUNIT_EXPECT_EQ(test, skb_shinfo(c->skb)->nr_frags, 1);
+			KUNIT_EXPECT_EQ(test, skb_frag_size(&skb_shinfo(c->skb)->frags[0]), 10);
+			KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 16),
+					(ssize_t)-EOVERFLOW);
+			splice_basic_expect_iter(test, &iter, &expected);
+			c->skb->len = 10;
+			c->skb->data_len = 10;
+			c->skb->truesize = truesize + 10;
+			KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 16),
+					(ssize_t)6);
+			KUNIT_EXPECT_EQ(test, iov_iter_count(&iter), 0UL);
+			KUNIT_EXPECT_EQ(test, c->skb->len, 16U);
+			KUNIT_EXPECT_EQ(test, c->skb->data_len, 16U);
+			KUNIT_EXPECT_EQ(test, c->skb->truesize, truesize + 16);
+			KUNIT_EXPECT_EQ(test, skb_shinfo(c->skb)->nr_frags, 1);
+			KUNIT_EXPECT_EQ(test, skb_frag_size(&skb_shinfo(c->skb)->frags[0]), 16);
+			*counter = bound;
+			KUNIT_EXPECT_EQ(test, skb_splice_from_iter(c->skb, &iter, 16), 0);
+			*counter = field == 2 ? truesize + 16 : 16;
+			/* A second legitimately owned input must retain normal release. */
+			KUNIT_ASSERT_EQ(test,
+					skb_append_pagefrags(c->skb, &c->other->page, 0, 1, 2), 0);
+			skb_len_add(c->skb, 1);
+			KUNIT_EXPECT_EQ(test, folio_ref_count(c->other), 2);
+			splice_basic_free_skb(c, 0);
+			KUNIT_ASSERT_NOT_NULL(test, c->folio);
+			KUNIT_ASSERT_NOT_NULL(test, c->other);
+			KUNIT_EXPECT_EQ(test, folio_ref_count(c->folio), 1);
+			KUNIT_EXPECT_EQ(test, folio_ref_count(c->other), 1);
+		}
+	}
+}
+
+struct splice_cleanup_guard {
+	struct splice_basic *c;
+	int refs;
+	unsigned int nr;
+};
+
+static void splice_cleanup_destructor(struct sk_buff *skb)
+{
+	struct splice_cleanup_guard *g = *(void **)skb->cb;
+
+	g->refs = folio_ref_count(g->c->folio);
+	g->nr = skb_shinfo(skb)->nr_frags;
+	/* Keep the known-live private owner safe, but fail on this rescue. */
+	if (g->refs == 1)
+		folio_get(g->c->folio);
+}
+
+static void skb_splice_basic_cleanup(struct kunit *test)
+{
+	int refs;
+
+	for (refs = 1; refs <= 3; refs++) {
+		struct splice_basic *c = splice_basic_new(test);
+		struct splice_cleanup_guard guard = { .c = c };
+		unsigned int want = refs == 2 ? 0 : BIT(0) | (refs == 3 ? BIT(2) : 0);
+		unsigned int seen;
+
+		KUNIT_ASSERT_EQ(test,
+				skb_append_pagefrags(c->skb, &c->folio->page, 0, 1, 1), 0);
+		skb_len_add(c->skb, 1);
+		if (refs == 1)
+			folio_put(c->folio);
+		else if (refs == 3)
+			folio_get(c->folio);
+		KUNIT_ASSERT_EQ(test, folio_ref_count(c->folio), refs);
+		*(void **)c->skb->cb = &guard;
+		c->skb->destructor = splice_cleanup_destructor;
+		seen = splice_basic_free_skb(c, want);
+		if (c->skb)
+			c->skb->destructor = NULL;
+		KUNIT_ASSERT_NULL(test, c->skb);
+		KUNIT_EXPECT_EQ(test, seen, want);
+		KUNIT_EXPECT_EQ(test, guard.refs, max(refs, 2));
+		KUNIT_EXPECT_EQ(test, guard.nr, 1U);
+		KUNIT_ASSERT_NOT_NULL(test, c->folio);
+		KUNIT_ASSERT_NOT_NULL(test, c->other);
+		KUNIT_EXPECT_EQ(test, folio_ref_count(c->folio), 1);
+		KUNIT_EXPECT_EQ(test, folio_ref_count(c->other), 1);
+	}
+}
+
 static struct kunit_case net_test_cases[] = {
+	KUNIT_CASE(skb_splice_basic_cleanup),
+	KUNIT_CASE(skb_splice_basic_accounting),
+	KUNIT_CASE(skb_splice_basic_append),
+	KUNIT_CASE(skb_splice_basic_progress),
 	KUNIT_CASE(alloc_skb_with_frags_test_tail),
 	KUNIT_CASE_PARAM(gso_test_func, gso_test_gen_params),
 	KUNIT_CASE_PARAM(ip_tunnel_flags_test_run,
