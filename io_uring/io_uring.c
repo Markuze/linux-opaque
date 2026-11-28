@@ -70,6 +70,10 @@
 
 #include "filetable.h"
 #include "io_uring.h"
+#include "opaque.h"
+#ifdef CONFIG_IO_URING_OPAQUE_BLOCK
+#include "opaque_internal.h"
+#endif
 #include "opdef.h"
 #include "refs.h"
 #include "tctx.h"
@@ -365,6 +369,21 @@ static struct io_kiocb *__io_prep_linked_timeout(struct io_kiocb *req)
 	return req->link;
 }
 
+/* Only this eligible block request, never the rest of a prepared chain. */
+static void io_opaque_queue_timeout(struct io_kiocb *req)
+{
+	struct io_kiocb *link;
+
+	lockdep_assert_held(&req->ctx->uring_lock);
+	if ((req->opcode != IORING_OP_OPAQUE_BLOCK_READ &&
+	     req->opcode != IORING_OP_OPAQUE_BLOCK_WRITE) ||
+	    !(req->flags & REQ_F_ARM_LTIMEOUT) || (req->flags & REQ_F_FAIL))
+		return;
+	link = __io_prep_linked_timeout(req);
+	if (link)
+		io_queue_linked_timeout(link);
+}
+
 static void io_prep_async_work(struct io_kiocb *req)
 {
 	const struct io_issue_def *def = &io_issue_defs[req->opcode];
@@ -448,6 +467,11 @@ void io_queue_iowq(struct io_kiocb *req)
 	BUG_ON(!tctx);
 	lockdep_assert_held(&req->ctx->uring_lock);
 
+	io_opaque_queue_timeout(req);
+	/* Timeout TW can precede this enqueue; prep resets work.flags. */
+	if (io_opaque_block_timed_out(req))
+		goto cancel;
+
 	if (current->flags & PF_KTHREAD)
 		goto cancel;
 
@@ -528,6 +552,7 @@ static __cold noinline bool io_queue_deferred(struct io_ring_ctx *ctx)
 			if (!de->req->link)
 				ctx->drain_req = de->req;
 		}
+		io_opaque_queue_timeout(de->req);
 		io_req_task_queue(de->req);
 		kfree(de);
 		first = false;
@@ -578,6 +603,48 @@ static void io_cq_unlock_post(struct io_ring_ctx *ctx)
 	io_cqring_wake(ctx);
 	io_commit_cqring_flush(ctx);
 }
+
+#ifdef CONFIG_IO_URING_OPAQUE_BLOCK
+/* Flush older deferred CQEs before reserving the direct, ownership-bearing CQE. */
+int io_opaque_block_commit(struct io_opaque_req *op)
+{
+	struct io_kiocb *req = op->req;
+	struct io_ring_ctx *ctx = req->ctx;
+	struct io_uring_cqe *cqe;
+	u64 flags = 0;
+	int ret;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	io_submit_flush_completions(ctx);
+	__io_cq_lock(ctx);
+	spin_lock(&op->store->tables);
+	if (atomic_read(&req->tctx->in_cancel) || READ_ONCE(op->store->dead)) {
+		spin_unlock(&op->store->tables);
+		__io_cq_unlock_post(ctx);
+		return -ECANCELED;
+	}
+	if (!io_get_cqe(ctx, &cqe, true)) {
+		spin_unlock(&op->store->tables);
+		__io_cq_unlock_post(ctx);
+		return -EOVERFLOW;
+	}
+	/* From this point a direct CQE exists, even if publication itself fails. */
+	ret = io_opaque_publish_locked(op, &flags);
+	cqe->user_data = req->cqe.user_data;
+	cqe->res = ret;
+	cqe->flags = 0;
+	cqe->big_cqe[0] = ret >= 0 ? op->handle : 0;
+	cqe->big_cqe[1] = ret >= 0 ? flags : 0;
+	/* Only the direct CQE carries ownership; do not retain stale extras. */
+	io_req_set_res32(req, ret, 0, 0, 0);
+	if (ret < 0)
+		req_set_fail(req);
+	req->flags |= REQ_F_CQE_SKIP;
+	spin_unlock(&op->store->tables);
+	__io_cq_unlock_post(ctx);
+	return ret;
+}
+#endif
 
 static void __io_cqring_overflow_flush(struct io_ring_ctx *ctx, bool dying)
 {
@@ -1144,6 +1211,8 @@ static inline struct io_kiocb *io_req_find_next(struct io_kiocb *req)
 		__io_req_find_next_prep(req);
 	nxt = req->link;
 	req->link = NULL;
+	if (nxt)
+		io_opaque_queue_timeout(nxt);
 	return nxt;
 }
 
@@ -1617,6 +1686,8 @@ bool io_wq_put_work(struct io_wq_work *work, struct io_wq_work **linked)
 	struct io_kiocb *nxt = NULL;
 
 	*linked = NULL;
+	/* Keep the worker ref until the completion-election marker is published. */
+	io_opaque_block_work_released(req);
 	if (!req_ref_put_and_test_atomic(req))
 		return false;
 
@@ -1657,7 +1728,8 @@ void io_wq_submit_work(struct io_wq_work *work)
 		req_ref_get(req);
 
 	/* either cancelled or io-wq is dying, so don't touch tctx->iowq */
-	if (atomic_read(&work->flags) & IO_WQ_WORK_CANCEL) {
+	if ((atomic_read(&work->flags) & IO_WQ_WORK_CANCEL) ||
+	    io_opaque_block_timed_out(req)) {
 fail:
 		io_req_put_file(req, false);
 		io_req_task_queue_fail(req, err);
@@ -1819,6 +1891,7 @@ static inline void io_queue_sqe(struct io_kiocb *req, unsigned int extra_flags)
 				   IO_URING_F_COMPLETE_DEFER | extra_flags;
 	int ret;
 
+	io_opaque_queue_timeout(req);
 	ret = io_issue_sqe(req, issue_flags);
 
 	/*

@@ -84,3 +84,14 @@ config IO_URING_BPF_OPS
 	def_bool y
 	depends on IO_URING
 	depends on BPF_SYSCALL && BPF_JIT && DEBUG_INFO_BTF
+
+
+config IO_URING_OPAQUE_BLOCK
+	bool "Restricted opaque scalar block READ/WRITE endpoint"
+	depends on IO_URING_OPAQUE_OBJ && BLOCK
+	default n
+	help
+	  Optional endpoint for authorized whole-block-device windows. READ builds
+	  private scalar objects. WRITE accepts only proven private immutable
+	  backings; vector RX and mapped capture objects are not supported.
+	  Endpoint shutdown drains admitted I/O before releasing the device claim.

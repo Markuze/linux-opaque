@@ -8,6 +8,8 @@
 #include <linux/uio.h>
 
 struct io_opaque_store;
+struct io_opaque_req;
+struct io_opaque_block_io;
 struct io_cancel_data;
 struct io_uring_opaque_config;
 struct seq_file;
@@ -66,6 +68,14 @@ struct io_opaque_req {
 	int result;
 	u16 op;
 	u16 collect_flags;
+	u16 block_ioprio;
+	bool block_consume;
+	bool dense_recv, dense_reserve_tried;
+	u8 nr_dense_pages, nr_dense_folios;
+	struct page *dense_pages[16];
+	struct page *dense_folios[4];
+	struct io_opaque_block_io *block;
+	struct cgroup_subsys_state *block_blkcg;
 	enum io_opaque_phase phase;
 	bool canceled;
 	bool slot_reserved;
@@ -140,6 +150,7 @@ void io_opaque_free(struct io_opaque_store *store);
 int io_opaque_recv_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe);
 int io_opaque_recv(struct io_kiocb *req, unsigned int issue_flags);
 __poll_t io_opaque_collect_poll(struct io_kiocb *req);
+bool io_opaque_collect_hold(struct io_kiocb *req);
 __poll_t io_opaque_poll_mask(struct io_kiocb *req);
 int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe);
 int io_opaque_issue(struct io_kiocb *req, unsigned int issue_flags);
@@ -156,6 +167,11 @@ bool io_opaque_cancel_all(struct io_ring_ctx *ctx, struct io_uring_task *tctx,
 static inline __poll_t io_opaque_collect_poll(struct io_kiocb *req)
 {
 	return 0;
+}
+
+static inline bool io_opaque_collect_hold(struct io_kiocb *req)
+{
+	return false;
 }
 
 static inline __poll_t io_opaque_poll_mask(struct io_kiocb *req)
@@ -228,5 +244,30 @@ static inline bool io_opaque_rx_poll_finish(struct io_kiocb *req, int error)
 static inline void io_opaque_rx_ctx_free(struct io_ring_ctx *ctx)
 {
 }
+#endif
+
+#ifdef CONFIG_IO_URING_OPAQUE_BLOCK
+int io_register_opaque_block(struct io_ring_ctx *ctx, void __user *arg);
+int io_opaque_block_read_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe);
+int io_opaque_block_read_issue(struct io_kiocb *req, unsigned int issue_flags);
+int io_opaque_block_write_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe);
+int io_opaque_block_write_issue(struct io_kiocb *req, unsigned int issue_flags);
+void io_opaque_block_cleanup(struct io_opaque_req *op);
+bool io_opaque_block_admitted(struct io_kiocb *req);
+bool io_opaque_block_timed_out(struct io_kiocb *req);
+bool io_opaque_block_defer_timeout(struct io_kiocb *prev, struct io_kiocb *timeout);
+void io_opaque_block_work_released(struct io_kiocb *req);
+int io_opaque_block_commit(struct io_opaque_req *op);
+#else
+static inline int io_register_opaque_block(struct io_ring_ctx *ctx, void __user *arg)
+{
+	return -EOPNOTSUPP;
+}
+static inline void io_opaque_block_cleanup(struct io_opaque_req *op) { }
+static inline bool io_opaque_block_admitted(struct io_kiocb *req) { return false; }
+static inline bool io_opaque_block_timed_out(struct io_kiocb *req) { return false; }
+static inline bool io_opaque_block_defer_timeout(struct io_kiocb *prev,
+					       struct io_kiocb *timeout) { return false; }
+static inline void io_opaque_block_work_released(struct io_kiocb *req) { }
 #endif
 #endif

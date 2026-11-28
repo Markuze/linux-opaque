@@ -13,6 +13,7 @@
 #include <linux/device_cgroup.h>
 #include <linux/blkdev.h>
 #include <linux/backing-dev.h>
+#include <linux/bitops.h>
 #include <linux/module.h>
 #include <linux/blkpg.h>
 #include <linux/magic.h>
@@ -906,6 +907,13 @@ static void bdev_unblock_writes(struct block_device *bdev)
 
 static bool bdev_may_open(struct block_device *bdev, blk_mode_t mode)
 {
+	lockdep_assert_held(&bdev->bd_disk->open_mutex);
+	/* Also gates stale partition objects no longer in part_tbl. */
+	if (bdev_is_partition(bdev) && bdev_whole(bdev)->bd_disk->raw_ro_file)
+		return false;
+	/* A raw RW claim excludes every further whole or partition open. */
+	if (bdev->bd_disk->raw_rw_file)
+		return false;
 	if (bdev_allow_write_mounted)
 		return true;
 	/* Writes blocked? */
@@ -935,20 +943,101 @@ static inline bool bdev_unclaimed(const struct file *bdev_file)
 
 static void bdev_yield_write_access(struct file *bdev_file)
 {
-	struct block_device *bdev;
+	struct block_device *bdev = file_bdev(bdev_file);
 
-	if (bdev_allow_write_mounted)
-		return;
-
+	lockdep_assert_held(&bdev->bd_disk->open_mutex);
 	if (bdev_unclaimed(bdev_file))
 		return;
 
-	bdev = file_bdev(bdev_file);
+	if (bdev->bd_disk->raw_ro_file == bdev_file)
+		bdev->bd_disk->raw_ro_file = NULL;
+	if (bdev->bd_disk->raw_rw_file == bdev_file)
+		bdev->bd_disk->raw_rw_file = NULL;
+	if (bdev_allow_write_mounted)
+		return;
 
 	if (bdev_file->f_mode & FMODE_WRITE_RESTRICTED)
 		bdev_unblock_writes(bdev);
 	else if (bdev_file->f_mode & FMODE_WRITE)
 		bdev->bd_writers--;
+}
+
+/* Core-visible fixed-media predicate, not a guarantee against admin aliases. */
+static bool bdev_raw_ro_supported(struct gendisk *disk)
+{
+#if IS_ENABLED(CONFIG_CDROM)
+	/* Reject even when CDROM is modular and disk_to_cdi() is unreachable. */
+	if (disk->cdi)
+		return false;
+#endif
+	return !bdev_allow_write_mounted &&
+		!(disk->flags & (GENHD_FL_REMOVABLE | GENHD_FL_HIDDEN)) &&
+		!disk->events && !disk->fops->check_events &&
+		!bdev_is_zoned(disk->part0);
+}
+
+/* No claim preparation, driver open or cache I/O before this admission check. */
+static int bdev_raw_precheck(struct gendisk *disk)
+{
+	/* bdev_add exposes part0 before the initial add-disk scan attempt ends. */
+	if (!test_bit_acquire(GD_ADDED, &disk->state))
+		return -EAGAIN;
+	if (!disk->raw_scan_eligible)
+		return -EOPNOTSUPP;
+	if (!disk_live(disk) || test_bit(GD_DEAD, &disk->state))
+		return -ENODEV;
+	if (!bdev_raw_ro_supported(disk))
+		return -EOPNOTSUPP;
+	/* Defensive transient fence, never a substitute for driver eligibility. */
+	if (test_bit(GD_SUPPRESS_PART_SCAN, &disk->state))
+		return -EAGAIN;
+	return 0;
+}
+
+static int bdev_raw_ro_guard(struct gendisk *disk)
+{
+	struct block_device *part;
+	unsigned long idx;
+	int ret;
+
+	lockdep_assert_held(&disk->open_mutex);
+	ret = bdev_raw_precheck(disk);
+	if (ret)
+		return ret;
+	if (disk->raw_ro_file || disk->raw_rw_file || disk->open_partitions ||
+	    disk->part0->bd_holders)
+		return -EBUSY;
+	xa_for_each_start(&disk->part_tbl, idx, part, 1)
+		return -EBUSY;
+	return 0;
+}
+
+/*
+ * After the RW claim's own whole open: only the retained authorized file and
+ * this open may be open, and the authorized file is the only writer.
+ */
+static int bdev_raw_rw_guard(struct block_device *bdev)
+{
+	struct gendisk *disk = bdev->bd_disk;
+	struct block_device *part;
+	unsigned long idx;
+	int ret;
+
+	lockdep_assert_held(&disk->open_mutex);
+	ret = bdev_raw_precheck(disk);
+	if (ret)
+		return ret;
+	/* The driver open may have discovered write-protected media. */
+	if (bdev_read_only(bdev))
+		return -EROFS;
+	if (disk->raw_ro_file || disk->raw_rw_file || disk->open_partitions ||
+	    bdev->bd_holders)
+		return -EBUSY;
+	xa_for_each_start(&disk->part_tbl, idx, part, 1)
+		return -EBUSY;
+	if (atomic_read(&bdev->bd_openers) != 2 || bdev->bd_writers != 1)
+		return -EBUSY;
+	return 0;
 }
 
 /**
@@ -973,7 +1062,29 @@ int bdev_open(struct block_device *bdev, blk_mode_t mode, void *holder,
 {
 	bool unblock_events = true;
 	struct gendisk *disk = bdev->bd_disk;
+	u64 raw_media_seq = 0;
 	int ret;
+
+	if (mode & BLK_OPEN_RAW_RO) {
+		if (mode != (BLK_OPEN_READ | BLK_OPEN_EXCL |
+			     BLK_OPEN_RESTRICT_WRITES | BLK_OPEN_STRICT_SCAN |
+			     BLK_OPEN_RAW_RO) || IS_ERR_OR_NULL(holder) ||
+		    !bdev_file || bdev_is_partition(bdev) ||
+		    holder == BDEV_I(BD_INODE(bdev)))
+			return -EINVAL;
+	}
+	if (mode & BLK_OPEN_RAW_RW) {
+		if (mode != (BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_EXCL |
+			     BLK_OPEN_STRICT_SCAN | BLK_OPEN_RAW_RW) ||
+		    IS_ERR_OR_NULL(holder) || !bdev_file ||
+		    bdev_is_partition(bdev) || holder == BDEV_I(BD_INODE(bdev)))
+			return -EINVAL;
+	}
+	if (mode & (BLK_OPEN_RAW_RO | BLK_OPEN_RAW_RW)) {
+		ret = bdev_raw_precheck(disk);
+		if (ret)
+			return ret;
+	}
 
 	if (holder) {
 		mode |= BLK_OPEN_EXCL;
@@ -988,9 +1099,19 @@ int bdev_open(struct block_device *bdev, blk_mode_t mode, void *holder,
 	disk_block_events(disk);
 
 	mutex_lock(&disk->open_mutex);
+	if (mode & (BLK_OPEN_RAW_RO | BLK_OPEN_RAW_RW)) {
+		ret = bdev_raw_precheck(disk);
+		if (ret)
+			goto abort_claiming;
+	}
 	ret = -ENXIO;
 	if (!disk_live(disk))
 		goto abort_claiming;
+	if (mode & (BLK_OPEN_RAW_RO | BLK_OPEN_RAW_RW)) {
+		mutex_lock(&bdev->bd_holder_lock);
+		raw_media_seq = disk->raw_media_seq;
+		mutex_unlock(&bdev->bd_holder_lock);
+	}
 	if (!try_module_get(disk->fops->owner))
 		goto abort_claiming;
 	ret = -EBUSY;
@@ -1002,9 +1123,38 @@ int bdev_open(struct block_device *bdev, blk_mode_t mode, void *holder,
 		ret = blkdev_get_whole(bdev, mode);
 	if (ret)
 		goto put_module;
+	if (mode & BLK_OPEN_RAW_RO) {
+		/* Driver open and the initial strict scan precede this guard. */
+		ret = bdev_raw_ro_guard(disk);
+		if (ret)
+			goto put_whole;
+		disk->raw_ro_file = bdev_file;
+	}
+	if (mode & BLK_OPEN_RAW_RW) {
+		/* Rechecked after the driver open and strict scan, then marked. */
+		ret = bdev_raw_rw_guard(bdev);
+		if (ret)
+			goto put_whole;
+		disk->raw_rw_file = bdev_file;
+	}
 	bdev_claim_write_access(bdev, mode);
 	if (holder) {
 		bd_finish_claiming(bdev, holder, hops);
+
+		if (mode & (BLK_OPEN_RAW_RO | BLK_OPEN_RAW_RW)) {
+			/*
+			 * Publication and notification use bd_holder_lock. A
+			 * notification before publication changes the sequence;
+			 * one after this check sees our published holder. Also
+			 * catch GD_DEAD set before its notification reaches us.
+			 */
+			mutex_lock(&bdev->bd_holder_lock);
+			ret = (test_bit(GD_DEAD, &disk->state) ||
+			       disk->raw_media_seq != raw_media_seq) ? -ENODEV : 0;
+			mutex_unlock(&bdev->bd_holder_lock);
+			if (ret)
+				goto end_raw_claim;
+		}
 
 		/*
 		 * Block event polling for write claims if requested.  Any write
@@ -1036,11 +1186,28 @@ int bdev_open(struct block_device *bdev, blk_mode_t mode, void *holder,
 	bdev_file->private_data = holder;
 
 	return 0;
+end_raw_claim:
+	/* No persistent event block was installed, and claiming is consumed. */
+	if (mode & BLK_OPEN_RAW_RO) {
+		disk->raw_ro_file = NULL;
+		bdev_unblock_writes(bdev);
+	} else {
+		disk->raw_rw_file = NULL;
+		bdev->bd_writers--;
+	}
+	/* Serializes with a callback still holding bd_holder_lock. */
+	bd_end_claim(bdev, holder);
+	blkdev_put_whole(bdev);
+	module_put(disk->fops->owner);
+	goto unlock;
+put_whole:
+	blkdev_put_whole(bdev);
 put_module:
 	module_put(disk->fops->owner);
 abort_claiming:
 	if (holder)
 		bd_abort_claiming(bdev, holder);
+unlock:
 	mutex_unlock(&disk->open_mutex);
 	disk_unblock_events(disk);
 	return ret;
@@ -1076,21 +1243,14 @@ static unsigned blk_to_file_flags(blk_mode_t mode)
 	return flags;
 }
 
-struct file *bdev_file_open_by_dev(dev_t dev, blk_mode_t mode, void *holder,
-				   const struct blk_holder_ops *hops)
+/* Consumes one no-open device reference, including on failure. */
+static struct file *bdev_file_open_owned(struct block_device *bdev,
+					 blk_mode_t mode, void *holder,
+					 const struct blk_holder_ops *hops)
 {
 	struct file *bdev_file;
-	struct block_device *bdev;
 	unsigned int flags;
 	int ret;
-
-	ret = bdev_permission(dev, mode, holder);
-	if (ret)
-		return ERR_PTR(ret);
-
-	bdev = blkdev_get_no_open(dev, true);
-	if (!bdev)
-		return ERR_PTR(-ENXIO);
 
 	flags = blk_to_file_flags(mode);
 	bdev_file = alloc_file_pseudo_noaccount(BD_INODE(bdev),
@@ -1110,7 +1270,132 @@ struct file *bdev_file_open_by_dev(dev_t dev, blk_mode_t mode, void *holder,
 	}
 	return bdev_file;
 }
+
+struct file *bdev_file_open_by_dev(dev_t dev, blk_mode_t mode, void *holder,
+				   const struct blk_holder_ops *hops)
+{
+	struct block_device *bdev;
+	int ret;
+
+	ret = bdev_permission(dev, mode, holder);
+	if (ret)
+		return ERR_PTR(ret);
+
+	bdev = blkdev_get_no_open(dev, true);
+	if (!bdev)
+		return ERR_PTR(-ENXIO);
+	return bdev_file_open_owned(bdev, mode, holder, hops);
+}
 EXPORT_SYMBOL(bdev_file_open_by_dev);
+
+/**
+ * bdev_file_claim_ro_from_file - independent whole-device raw RO claim
+ * @auth: pinned, authorized nonexclusive O_RDONLY whole block file
+ * @holder: caller's independent holder identity (not NULL or an error pointer)
+ * @hops: ordinary block holder callbacks, with their usual unlock convention
+ *
+ * Retains the same bdev, never looks it up by dev_t, and leaves @auth unchanged.
+ * The caller must retain @auth, perform range/file security hooks separately,
+ * and establish checked whole-mapping cache synchronization after admission,
+ * before use. This helper checks current device-cgroup policy and acquires an
+ * independent file/claim/write restriction. Only fixed, non-zoned media with
+ * no registered/open partitions, events or CD association is supported, with
+ * restrictions enforced. Drivers must assert scan eligibility before publication; this is
+ * not protection against admin aliases, capacity changes, DMA or kernel I/O.
+ * Native qualification of the exact disk/queue and endpoint contract is still
+ * required. GD_ADDED means the initial add-disk scan attempt ended, not that
+ * the underlying bytes lack a partition table. The guards check registered
+ * and open partitions. Before that initial attempt ends, admission returns
+ * -EAGAIN; an unqualified published driver returns -EOPNOTSUPP, without opening it.
+ *
+ * A notification may run before a late failure is returned: the holder anchor
+ * must already be valid, including on error. Callback use of that anchor after
+ * dropping bd_holder_lock requires the callback's own lifetime reference.
+ *
+ * Return: independent pseudo file, or ERR_PTR. Release with bdev_fput() after
+ * all device users drain; only then may caller release its holder anchor.
+ */
+struct file *bdev_file_claim_ro_from_file(struct file *auth, void *holder,
+					  const struct blk_holder_ops *hops)
+{
+	const blk_mode_t mode = BLK_OPEN_READ | BLK_OPEN_EXCL |
+		BLK_OPEN_RESTRICT_WRITES | BLK_OPEN_STRICT_SCAN | BLK_OPEN_RAW_RO;
+	struct block_device *bdev;
+	int ret;
+
+	if (!auth || (auth->f_flags & (O_PATH | O_ACCMODE)) != O_RDONLY ||
+	    (auth->f_mode & (FMODE_READ | FMODE_WRITE | FMODE_PATH |
+			     FMODE_WRITE_RESTRICTED | FMODE_OPENED)) !=
+			    (FMODE_READ | FMODE_OPENED))
+		return ERR_PTR(-EBADF);
+	if (!S_ISBLK(file_inode(auth)->i_mode) || auth->f_op != &def_blk_fops)
+		return ERR_PTR(-EINVAL);
+	if (auth->private_data || IS_ERR_OR_NULL(holder))
+		return ERR_PTR(-EINVAL);
+	bdev = file_bdev(auth);
+	/* That token is reserved for the ordinary synchronous-yield sentinel. */
+	if (bdev_is_partition(bdev) || holder == BDEV_I(BD_INODE(bdev)))
+		return ERR_PTR(-EINVAL);
+	ret = bdev_raw_precheck(bdev->bd_disk);
+	if (ret)
+		return ERR_PTR(ret);
+	ret = bdev_permission(bdev->bd_dev, mode, holder);
+	if (ret)
+		return ERR_PTR(ret);
+	get_device(&bdev->bd_device);
+	return bdev_file_open_owned(bdev, mode, holder, hops);
+}
+
+/**
+ * bdev_file_claim_rw_from_file - independent partitionless raw RW claim
+ * @auth: pinned, authorized nonexclusive O_RDWR whole block file
+ * @holder: caller's independent holder identity (not NULL or an error pointer)
+ * @hops: ordinary block holder callbacks, with their usual unlock convention
+ *
+ * Like bdev_file_claim_ro_from_file(), but write-capable and with its own mode
+ * and owner marker. The same bdev is retained and @auth is left unchanged. The
+ * claim succeeds only while @auth is the sole other opener and sole writer of
+ * the whole device with no registered/open partitions, then refuses further opens
+ * until released. It cannot police use of @auth itself by its owner. The caller
+ * must retain @auth, perform range/file security hooks separately, and
+ * synchronize the whole mapping after admission, before use. The RO helper's
+ * driver eligibility, initial-publication and native qualification rules apply.
+ *
+ * Return: independent pseudo file, or ERR_PTR. Release with bdev_fput() after
+ * all device users drain; only then may caller release its holder anchor.
+ */
+struct file *bdev_file_claim_rw_from_file(struct file *auth, void *holder,
+					  const struct blk_holder_ops *hops)
+{
+	const blk_mode_t mode = BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_EXCL |
+		BLK_OPEN_STRICT_SCAN | BLK_OPEN_RAW_RW;
+	struct block_device *bdev;
+	int ret;
+
+	if (!auth || (auth->f_flags & (O_PATH | O_ACCMODE)) != O_RDWR ||
+	    (auth->f_mode & (FMODE_READ | FMODE_WRITE | FMODE_PATH |
+			     FMODE_WRITE_RESTRICTED | FMODE_OPENED)) !=
+			    (FMODE_READ | FMODE_WRITE | FMODE_OPENED))
+		return ERR_PTR(-EBADF);
+	if (!S_ISBLK(file_inode(auth)->i_mode) || auth->f_op != &def_blk_fops)
+		return ERR_PTR(-EINVAL);
+	if (auth->private_data || IS_ERR_OR_NULL(holder))
+		return ERR_PTR(-EINVAL);
+	bdev = file_bdev(auth);
+	if (bdev_is_partition(bdev) || holder == BDEV_I(BD_INODE(bdev)))
+		return ERR_PTR(-EINVAL);
+	ret = bdev_raw_precheck(bdev->bd_disk);
+	if (ret)
+		return ERR_PTR(ret);
+	/* The by-dev open does not perform the by-path read-only check. */
+	if (bdev_read_only(bdev))
+		return ERR_PTR(-EROFS);
+	ret = bdev_permission(bdev->bd_dev, mode, holder);
+	if (ret)
+		return ERR_PTR(ret);
+	get_device(&bdev->bd_device);
+	return bdev_file_open_owned(bdev, mode, holder, hops);
+}
 
 struct file *bdev_file_open_by_path(const char *path, blk_mode_t mode,
 				    void *holder,
@@ -1313,6 +1598,9 @@ EXPORT_SYMBOL(lookup_bdev);
 void bdev_mark_dead(struct block_device *bdev, bool surprise)
 {
 	mutex_lock(&bdev->bd_holder_lock);
+	/* Media replacement need not set GD_DEAD (e.g. loop). */
+	if (!bdev_is_partition(bdev))
+		bdev->bd_disk->raw_media_seq++;
 	if (bdev->bd_holder_ops && bdev->bd_holder_ops->mark_dead)
 		bdev->bd_holder_ops->mark_dead(bdev, surprise);
 	else {

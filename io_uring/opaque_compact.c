@@ -312,8 +312,11 @@ static struct page *io_opaque_inventory_alloc_page(void)
 				     IO_OPAQUE_SETUP_ORDER0);
 }
 
-/* Setup owns one base reference per page, independent of any TCP references. */
-int io_opaque_inventory_init(struct io_opaque_store *store, u64 count)
+static void io_opaque_inventory_free(struct io_opaque_inventory **invp);
+
+/* Setup owns one base reference per folio, independent of TCP subpage refs. */
+static int io_opaque_inventory_create(u64 count,
+				      u32 order, struct io_opaque_inventory **invp)
 {
 	struct io_opaque_inventory *inv;
 	unsigned long *seed;
@@ -337,8 +340,17 @@ int io_opaque_inventory_init(struct io_opaque_store *store, u64 count)
 	init_llist_head(&inv->pending);
 	spin_lock_init(&inv->cooling_lock);
 	atomic_set(&inv->nr_cooling, 0);
+	inv->order = order;
 	for (i = 0; i < count; i++) {
-		struct page *page = io_opaque_inventory_alloc_page();
+		struct page *page;
+
+		if (order) {
+			page = alloc_pages(IO_OPAQUE_SETUP_GFP | __GFP_COMP, order);
+			if (page)
+				io_opaque_setup_account(page, IO_OPAQUE_SETUP_PAGE, true);
+		} else {
+			page = io_opaque_inventory_alloc_page();
+		}
 
 		if (!page)
 			goto fail;
@@ -359,10 +371,10 @@ int io_opaque_inventory_init(struct io_opaque_store *store, u64 count)
 		goto fail;
 	}
 	io_opaque_setup_free(seed);
-	store->inventory = inv;
+	*invp = inv;
 	ret = io_opaque_mag_init(&inv->magazines, &inv->depot);
 	if (ret) {
-		io_opaque_inventory_destroy(store);
+		io_opaque_inventory_free(invp);
 		return ret;
 	}
 	return 0;
@@ -377,14 +389,26 @@ fail:
 	return ret;
 }
 
-struct page *io_opaque_inventory_take(struct io_opaque_store *store)
+int io_opaque_inventory_init(struct io_opaque_store *store, u64 count)
 {
-	struct io_opaque_inventory *inv = store->inventory;
+	return io_opaque_inventory_create(count, 0, &store->inventory);
+}
+
+int io_opaque_dense_inventory_init(struct io_opaque_store *store, u64 count, u32 order)
+{
+	return io_opaque_inventory_create(count, order, &store->dense_inventory);
+}
+
+struct page *io_opaque_inventory_take_order(struct io_opaque_store *store, u32 order)
+{
+	struct io_opaque_inventory *inv = order ? store->dense_inventory : store->inventory;
 	struct io_opaque_inventory_entry *entry;
 	struct llist_node *node, *next;
 	unsigned long index;
-	unsigned int scanned = 0;
+	unsigned int scanned = 0, remaining;
 	struct page *page = NULL;
+	if (!inv || inv->order != order)
+		return NULL;
 	if (!io_opaque_mag_take(&inv->magazines, &index)) {
 		/* Capture/CREATE/compaction take pages only from task context. Return
 		 * never takes this lock: it publishes to the MPSC pending list. Batch
@@ -397,7 +421,16 @@ struct page *io_opaque_inventory_take(struct io_opaque_store *store)
 			entry = llist_entry(node, struct io_opaque_inventory_entry, pending);
 			list_add_tail(&entry->cooling, &inv->cooling);
 		}
-		while (!list_empty(&inv->cooling) && scanned++ < 32) {
+		remaining = atomic_read(&inv->nr_cooling);
+		while (!list_empty(&inv->cooling) && remaining--) {
+			/* Full snapshot sweep, but each lock hold is bounded as in M. */
+			if (scanned++ == 32) {
+				spin_unlock(&inv->cooling_lock);
+				spin_lock(&inv->cooling_lock);
+				if (list_empty(&inv->cooling))
+					break;
+				scanned = 1;
+			}
 			entry = list_first_entry(&inv->cooling, struct io_opaque_inventory_entry,
 						 cooling);
 			list_move_tail(&entry->cooling, &inv->cooling);
@@ -419,6 +452,32 @@ found:
 	return page;
 }
 
+struct page *io_opaque_inventory_take(struct io_opaque_store *store)
+{
+	return io_opaque_inventory_take_order(store, 0);
+}
+
+unsigned int io_opaque_inventory_take_bulk_order(struct io_opaque_store *store,
+		u32 order, struct page **pages, unsigned int nr)
+{
+	unsigned int taken = 0;
+
+	while (taken < nr) {
+		struct page *page = io_opaque_inventory_take_order(store, order);
+
+		if (!page)
+			break;
+		pages[taken++] = page;
+	}
+	return taken;
+}
+
+unsigned int io_opaque_inventory_take_bulk(struct io_opaque_store *store,
+		struct page **pages, unsigned int nr)
+{
+	return io_opaque_inventory_take_bulk_order(store, 0, pages, nr);
+}
+
 static void io_opaque_inventory_return(struct io_opaque_inventory *inv, struct page *page)
 {
 	unsigned long index = page_private(page) - 1;
@@ -436,9 +495,9 @@ static void io_opaque_inventory_return(struct io_opaque_inventory *inv, struct p
 	}
 }
 
-void io_opaque_inventory_destroy(struct io_opaque_store *store)
+static void io_opaque_inventory_free(struct io_opaque_inventory **invp)
 {
-	struct io_opaque_inventory *inv = store->inventory;
+	struct io_opaque_inventory *inv = *invp;
 	u32 i;
 
 	if (!inv)
@@ -455,7 +514,13 @@ void io_opaque_inventory_destroy(struct io_opaque_store *store)
 	}
 	io_opaque_setup_free(inv->entries);
 	io_opaque_setup_free(inv);
-	store->inventory = NULL;
+	*invp = NULL;
+}
+
+void io_opaque_inventory_destroy(struct io_opaque_store *store)
+{
+	io_opaque_inventory_free(&store->dense_inventory);
+	io_opaque_inventory_free(&store->inventory);
 }
 
 void io_opaque_unit_cache_init(struct io_opaque_store *store, u32 limit, u32 order)
@@ -542,7 +607,12 @@ static bool io_opaque_unit_retire(struct io_opaque_store *store,
 void io_opaque_unit_put(struct io_opaque_store *store, struct page *page)
 {
 	if (store->inventory) {
-		io_opaque_inventory_return(store->inventory, page);
+		struct io_opaque_inventory *inv = compound_order(page) ?
+			store->dense_inventory : store->inventory;
+
+		if (WARN_ON_ONCE(!inv || inv->order != compound_order(page)))
+			return;
+		io_opaque_inventory_return(inv, page);
 		return;
 	}
 	if (!io_opaque_unit_retire(store, page))
@@ -694,6 +764,8 @@ int io_opaque_compact_build(struct io_opaque_req *op)
 	struct io_opaque_cursor cursor;
 	u64 done = 0, length = op->data->length;
 	u32 units = io_opaque_dest_units(store, length);
+	bool block_private = IS_ENABLED(CONFIG_IO_URING_OPAQUE_BLOCK) &&
+			     io_opaque_content_stable(op->data);
 	/*
 	 * What the copy holds besides the original: its pages, a block of one chunk for each unit,
 	 * and its vector. They are reserved together, so that the copy cannot be refused for its
@@ -763,6 +835,8 @@ int io_opaque_compact_build(struct io_opaque_req *op)
 			goto out;
 		}
 		extent->backing->ref = IO_OPAQUE_REF_UNIT;
+		extent->backing->block_private = block_private;
+		extent->backing->content_stable = block_private;
 		op->reserved -= page_size(page);
 		if (flags & IO_OPAQUE_EXT_COVERED)
 			op->reserved -= io_opaque_alone_bytes;

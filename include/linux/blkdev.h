@@ -140,6 +140,10 @@ struct blk_integrity {
 #define BLK_OPEN_RESTRICT_WRITES	((__force blk_mode_t)(1 << 5))
 /* return partition scanning errors */
 #define BLK_OPEN_STRICT_SCAN	((__force blk_mode_t)(1 << 6))
+/* Internal partitionless raw RO claim; never derived from userspace flags. */
+#define BLK_OPEN_RAW_RO		((__force blk_mode_t)(1 << 7))
+/* Internal partitionless raw RW claim; never derived from userspace flags. */
+#define BLK_OPEN_RAW_RW		((__force blk_mode_t)(1 << 8))
 
 struct gendisk {
 	/*
@@ -178,6 +182,18 @@ struct gendisk {
 
 	struct mutex open_mutex;	/* open/close mutex */
 	unsigned open_partitions;	/* number of open partitions */
+	/*
+	 * Driver scan assertion, false by default and immutable after add_disk.
+	 * Set before publication only for reviewed paths with no deferred or
+	 * driver-initiated rescan while live. Not a DMA or alias qualification.
+	 */
+	bool raw_scan_eligible;
+	/* Owned by this pseudo file, no back-reference pin; open_mutex protects. */
+	struct file *raw_ro_file;
+	/* Same ownership rule, for the separate raw RW claim. */
+	struct file *raw_rw_file;
+	/* Whole-device media notifications; part0->bd_holder_lock protects. */
+	u64 raw_media_seq;
 
 	struct backing_dev_info	*bdi;
 	struct kobject queue_kobj;	/* the queue/ directory */
@@ -1699,6 +1715,10 @@ struct file *bdev_file_open_by_dev(dev_t dev, blk_mode_t mode, void *holder,
 		const struct blk_holder_ops *hops);
 struct file *bdev_file_open_by_path(const char *path, blk_mode_t mode,
 		void *holder, const struct blk_holder_ops *hops);
+struct file *bdev_file_claim_ro_from_file(struct file *auth, void *holder,
+					  const struct blk_holder_ops *hops);
+struct file *bdev_file_claim_rw_from_file(struct file *auth, void *holder,
+					  const struct blk_holder_ops *hops);
 int bd_prepare_to_claim(struct block_device *bdev, void *holder,
 		const struct blk_holder_ops *hops);
 void bd_abort_claiming(struct block_device *bdev, void *holder);

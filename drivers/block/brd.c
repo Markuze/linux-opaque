@@ -336,6 +336,8 @@ static int brd_alloc(int i)
 	disk->private_data	= brd;
 	strscpy(disk->disk_name, buf, DISK_NAME_LEN);
 	set_capacity(disk, rd_size * 2);
+	/* Fixed capacity; only core initial/explicit scans, no driver rescans. */
+	disk->raw_scan_eligible = true;
 	
 	err = add_disk(disk);
 	if (err)

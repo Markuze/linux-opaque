@@ -10,9 +10,12 @@
 #include <uapi/linux/io_uring.h>
 
 #include "io_uring.h"
+#include "io-wq.h"
+#include "opaque.h"
 #include "refs.h"
 #include "cancel.h"
 #include "timeout.h"
+#include "tctx.h"
 
 struct io_timeout {
 	struct file			*file;
@@ -306,6 +309,44 @@ static struct io_kiocb *__io_disarm_linked_timeout(struct io_kiocb *req,
 	return NULL;
 }
 
+/*
+ * Test expiry, or claim completion before an irreversible side effect. The
+ * timer claims timeout->head under timeout_lock, not in its delayed task work.
+ * Keep an expired link intact: its task work still owns the parent's ref and
+ * must hand off before the parent retires. No opaque workspace is used in IRQ
+ * context. Match io_disarm_next's completion_lock -> timeout_lock ordering.
+ */
+bool io_link_timeout_claim(struct io_kiocb *req, bool disarm)
+{
+	struct io_ring_ctx *ctx = req->ctx;
+	struct io_kiocb *link = NULL;
+	bool expired = false;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	spin_lock(&ctx->completion_lock);
+	raw_spin_lock_irq(&ctx->timeout_lock);
+	if ((req->flags & REQ_F_LINK_TIMEOUT) && req->link &&
+	    req->link->opcode == IORING_OP_LINK_TIMEOUT) {
+		struct io_timeout *timeout = io_kiocb_to_cmd(req->link,
+							 struct io_timeout);
+
+		expired = !timeout->head;
+		if (disarm && !expired)
+			link = __io_disarm_linked_timeout(req, req->link);
+	} else if (disarm && (req->flags & REQ_F_ARM_LTIMEOUT)) {
+		req->flags &= ~REQ_F_ARM_LTIMEOUT;
+		if (req->link && req->link->opcode == IORING_OP_LINK_TIMEOUT) {
+			link = req->link;
+			io_remove_next_linked(req);
+		}
+	}
+	raw_spin_unlock_irq(&ctx->timeout_lock);
+	spin_unlock(&ctx->completion_lock);
+	if (link)
+		io_req_queue_tw_complete(link, -ECANCELED);
+	return !expired;
+}
+
 static enum hrtimer_restart io_timeout_fn(struct hrtimer *timer)
 {
 	struct io_timeout_data *data = container_of(timer,
@@ -382,6 +423,32 @@ int io_timeout_cancel(struct io_ring_ctx *ctx, struct io_cancel_data *cd)
 	return 0;
 }
 
+static bool io_link_timeout_match_work(struct io_wq_work *work, void *data)
+{
+	return work == data;
+}
+
+/* The IRQ's parent hold prevents a final put in io_run_cancel(). */
+static void io_link_timeout_cancel_block(struct io_kiocb *prev)
+{
+	struct io_ring_ctx *ctx = prev->ctx;
+	struct io_tctx_node *node;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	guard(mutex)(&ctx->tctx_lock);
+	list_for_each_entry(node, &ctx->tctx_list, ctx_node) {
+		struct io_uring_task *tctx = node->task->io_uring;
+
+		if (tctx != prev->tctx)
+			continue;
+		/* As in io_uring_try_cancel_iowq: node removal precedes wq exit. */
+		if (tctx->io_wq)
+			io_wq_cancel_cb(tctx->io_wq, io_link_timeout_match_work,
+					&prev->work, false);
+		break;
+	}
+}
+
 static void io_req_task_link_timeout(struct io_tw_req tw_req, io_tw_token_t tw)
 {
 	struct io_kiocb *req = tw_req.req;
@@ -390,6 +457,16 @@ static void io_req_task_link_timeout(struct io_tw_req tw_req, io_tw_token_t tw)
 	int ret;
 
 	if (prev) {
+		bool block;
+
+		io_tw_lock(req->ctx, tw);
+		/* Block expiry is tied to prev, including its pre-admission io-wq wait. */
+		block = prev->opcode == IORING_OP_OPAQUE_BLOCK_READ ||
+			prev->opcode == IORING_OP_OPAQUE_BLOCK_WRITE;
+		if (io_opaque_block_defer_timeout(prev, req))
+			return;
+		if (block)
+			io_link_timeout_cancel_block(prev);
 		/*
 		 * splice the linked timeout out of prev's chain if the regular
 		 * completion path didn't already do it.
@@ -398,7 +475,12 @@ static void io_req_task_link_timeout(struct io_tw_req tw_req, io_tw_token_t tw)
 			prev->link = req->link;
 		req->link = NULL;
 
-		if (!tw.cancel) {
+		/* Block deferral recorded exact-request cancellation; never search by tag. */
+		if (tw.cancel) {
+			ret = -ECANCELED;
+		} else if (block) {
+			ret = 0;
+		} else {
 			struct io_cancel_data cd = {
 				.ctx		= req->ctx,
 				.data		= prev->cqe.user_data,
@@ -408,8 +490,6 @@ static void io_req_task_link_timeout(struct io_tw_req tw_req, io_tw_token_t tw)
 			/* a number of requests for futex and waitid */
 			if (ret > 0)
 				ret = 0;
-		} else {
-			ret = -ECANCELED;
 		}
 		io_req_set_res(req, ret ?: -ETIME, 0);
 		io_req_task_complete(tw_req, tw);

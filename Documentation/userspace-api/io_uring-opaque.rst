@@ -491,8 +491,12 @@ table grows after registration; exhaustion returns ENOMEM. ``max_objects``, ``ma
 ``max_extents`` and ``max_requests`` must be zero, as must all reserved fields.
 The distinct ``flags`` and ``zcrx_id`` members select MAIO binding, including
 registered instance zero. Without the MAIO flag, zcrx_id must be zero and the
-store uses private allocation. ``dense_order`` and ``dense_bytes`` must be
-zero; nonzero controls return EOPNOTSUPP pending the separate DENSE/HOLD gate.
+store uses private allocation. ``dense_order`` and ``dense_bytes`` are either
+both zero (order-0 inventory) or both nonzero (reserved dense inventory).
+The folio size is at most 64 KiB and ``dense_bytes`` is folio-aligned; remaining
+order-0 inventory covers at least max(16, ceil(max_object_size/PAGE_SIZE) + 1)
+pages. Nonzero dense controls with MAIO return EOPNOTSUPP. All inventory and
+cache stock is charged; shape admission does not guarantee allocation success.
 Registering reserves the hard-limit capacity against the registration owner's
 locked-memory accounting, plus its fixed physical destination inventory,
 including the possible-CPU stock allowance described below. Inventory pages
@@ -524,14 +528,20 @@ Receive and range decisions
 ===========================
 
 Submit ``IORING_OP_OPAQUE_COLLECT`` on a connected TCP socket, selecting the
-store in ``opaque_store_id``, with zero ``ioprio`` and length. Collection is
+store in ``opaque_store_id``, with zero length. ``ioprio`` accepts
+``IORING_RECVSEND_POLL_FIRST`` and ``IORING_OPAQUE_COLLECT_F_HOLD``.
+HOLD collects only requested ranges and keeps FIN behind held payload pending
+demand. ``IORING_OPAQUE_RECV_F_DENSE`` in RECV_OBJECT ``rw_flags`` requests
+packed private copying; it is unsupported for bound MAIO stores and vector
+stores. Packing alone does not prove stable input for BIO WRITE. Collection is
 inherently multishot; ``IORING_RECV_MULTISHOT`` is not an accepted flag. The first
 32-byte CQE has result zero, ``IORING_CQE_F_MORE``, and a stream token in its
 first extra word. Stream offset zero denotes the first unread byte when
 ownership is acquired. No bytes are consumed before this CQE can be posted.
 A full completion queue rejects attachment with ENOSPC before acquiring the
 receive claim or consuming TCP bytes. Drain completions before retrying attach.
-``IORING_RECVSEND_POLL_FIRST`` waits for socket readiness before attachment.
+``IORING_RECVSEND_POLL_FIRST`` waits for readiness before collection; attachment
+first validates ownership and delivers the stream token.
 A backing quota stall produces a nonterminal 32-byte CQE with result
 ``-ENOBUFS`` and ``IORING_CQE_F_MORE``. Its extra words contain the stream token
 and the absolute first unread TCP offset respectively. The notification is

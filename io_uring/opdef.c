@@ -606,12 +606,29 @@ const struct io_issue_def io_issue_defs[] = {
 		.prep			= io_eopnotsupp_prep,
 #endif
 	},
-	/* Namespace only: keep block execution unavailable until its review gate. */
 	[IORING_OP_OPAQUE_BLOCK_READ] = {
+		.ioprio			= 1,
+		.needs_file		= 1,
+		.unbound_nonreg_file	= 1,
+		.plug			= 1,
+#ifdef CONFIG_IO_URING_OPAQUE_BLOCK
+		.prep			= io_opaque_block_read_prep,
+		.issue			= io_opaque_block_read_issue,
+#else
 		.prep			= io_eopnotsupp_prep,
+#endif
 	},
 	[IORING_OP_OPAQUE_BLOCK_WRITE] = {
+		.ioprio			= 1,
+		.needs_file		= 1,
+		.unbound_nonreg_file	= 1,
+		.plug			= 1,
+#ifdef CONFIG_IO_URING_OPAQUE_BLOCK
+		.prep			= io_opaque_block_write_prep,
+		.issue			= io_opaque_block_write_issue,
+#else
 		.prep			= io_eopnotsupp_prep,
+#endif
 	},
 	[IORING_OP_OPAQUE_OBJ] = {
 		.audit_skip		= 1,
@@ -912,10 +929,12 @@ const struct io_cold_def io_cold_defs[] = {
 #endif
 	},
 	[IORING_OP_OPAQUE_BLOCK_READ] = {
-		.name			= "OPAQUE_BLOCK_READ",
+		.name = "OPAQUE_BLOCK_READ",
+		.cleanup = io_opaque_cleanup,
 	},
 	[IORING_OP_OPAQUE_BLOCK_WRITE] = {
-		.name			= "OPAQUE_BLOCK_WRITE",
+		.name = "OPAQUE_BLOCK_WRITE",
+		.cleanup = io_opaque_cleanup,
 	},
 };
 

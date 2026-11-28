@@ -433,6 +433,10 @@ int bdev_add_partition(struct gendisk *disk, int partno, sector_t start,
 	int ret;
 
 	mutex_lock(&disk->open_mutex);
+	if (disk->raw_ro_file || disk->raw_rw_file) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (!disk_live(disk)) {
 		ret = -ENXIO;
 		goto out;
@@ -462,6 +466,10 @@ int bdev_del_partition(struct gendisk *disk, int partno)
 	int ret = -ENXIO;
 
 	mutex_lock(&disk->open_mutex);
+	if (disk->raw_ro_file || disk->raw_rw_file) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 	part = xa_load(&disk->part_tbl, partno);
 	if (!part)
 		goto out_unlock;
@@ -495,6 +503,10 @@ int bdev_resize_partition(struct gendisk *disk, int partno, sector_t start,
 	int ret = -ENXIO;
 
 	mutex_lock(&disk->open_mutex);
+	if (disk->raw_ro_file || disk->raw_rw_file) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 	part = xa_load(&disk->part_tbl, partno);
 	if (!part)
 		goto out_unlock;
@@ -649,6 +661,9 @@ int bdev_disk_changed(struct gendisk *disk, bool invalidate)
 
 	lockdep_assert_held(&disk->open_mutex);
 
+	/* Eligible drivers have no asynchronous scan request to defer or replay. */
+	if (disk->raw_ro_file || disk->raw_rw_file)
+		return -EBUSY;
 	if (!disk_live(disk))
 		return -ENXIO;
 

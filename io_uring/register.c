@@ -20,6 +20,7 @@
 
 #include "filetable.h"
 #include "io_uring.h"
+#include "opaque.h"
 #include "opdef.h"
 #include "tctx.h"
 #include "rsrc.h"
@@ -1039,6 +1040,12 @@ static int __io_uring_register(struct io_ring_ctx *ctx, unsigned opcode,
 			WRITE_ONCE(ctx->bpf_filters,
 				   ctx->restrictions.bpf_filters->filters);
 		break;
+	case IORING_REGISTER_OPAQUE_BLOCK:
+		if (!arg || nr_args != 1)
+			return -EINVAL;
+		ret = io_register_opaque_block(ctx, arg);
+		break;
+
 	default:
 		ret = -EINVAL;
 		break;

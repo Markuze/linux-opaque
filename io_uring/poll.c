@@ -78,6 +78,8 @@ static __poll_t io_poll_mask(struct io_kiocb *req, struct poll_table_struct *pt)
 	/* Enroll before sampling persistent readiness, closing the wake/arm race. */
 	__poll_t mask = vfs_poll(req->file, pt);
 
+	if (io_opaque_collect_hold(req))
+		mask &= EPOLLERR;
 	mask |= io_opaque_poll_mask(req);
 	if (io_poll_rx_owned(req))
 		mask |= EPOLLIN | EPOLLRDNORM;
@@ -509,6 +511,9 @@ static int io_poll_wake(struct wait_queue_entry *wait, unsigned mode, int sync,
 			return 0;
 		/* The private key is never reported as file readiness. */
 		mask = 0;
+	} else if (mask && io_opaque_collect_hold(req) &&
+		   !(mask & EPOLLERR) && !io_opaque_poll_mask(req)) {
+		return 0;
 	}
 
 	/* for instances that support it check for an event match first */

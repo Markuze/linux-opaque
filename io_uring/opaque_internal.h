@@ -180,6 +180,13 @@ enum io_opaque_ref {
 	IO_OPAQUE_REF_UNIT,
 };
 
+/* Mode bits are sticky until root recycle; low bits pin root metadata. */
+#define IO_OPAQUE_RELEASE_SERIALIZED BIT_ULL(62)
+#define IO_OPAQUE_RELEASE_DONE BIT_ULL(61)
+#define IO_OPAQUE_RELEASE_GC BIT_ULL(60)
+#define IO_OPAQUE_RELEASE_SHARED BIT_ULL(59)
+#define IO_OPAQUE_RELEASE_PINS (IO_OPAQUE_RELEASE_SHARED - 1)
+
 struct io_opaque_backing {
 	refcount_t refs;
 	u32 filled;
@@ -195,9 +202,12 @@ struct io_opaque_backing {
 	bool accounted;
 	/* The page is in the area of the MAIO instance that the store binds. */
 	bool area;
-	/* Reserved for the announced-put protocol; protected by transient_lock. */
-	u32 release_prepared;
-	bool release_done;
+	/* Private CREATE/READ provenance, valid even with optional BLOCK disabled. */
+	bool block_private;
+	/* Capture proved immutable input, not merely a lifetime pin. */
+	bool content_stable;
+	/* Fast pins/DONE use one atomic word. Serialized accounting holds transient_lock. */
+	atomic64_t release_state;
 	struct io_opaque_handoff *handoff;
 	/* Collector-owned while at least one retired extent retains this root. */
 	struct list_head gc_link;
@@ -207,6 +217,11 @@ struct io_opaque_backing {
 	bool gc_released;
 	bool gc_done;
 };
+
+static inline u32 io_opaque_release_pins(struct io_opaque_backing *backing)
+{
+	return atomic64_read(&backing->release_state) & IO_OPAQUE_RELEASE_PINS;
+}
 
 struct io_opaque_handoff {
 	struct list_head free;
@@ -542,6 +557,7 @@ struct io_opaque_stream {
 	bool closed;
 	/* Collection pass may not take undecided bytes off the socket. */
 	bool hold_undecided;
+	bool hold, wanted, fin_held;
 	/*
 	 * The call of the actor that is under way, if any: the references that
 	 * its captures have still to settle. Attaching the stream allocates the
@@ -604,6 +620,7 @@ struct io_opaque_inventory {
 	spinlock_t cooling_lock; /* Task consumers only; never taken by return. */
 	struct list_head cooling;
 	u32 nr;
+	u32 order;
 	atomic_t nr_cooling;
 };
 
@@ -881,6 +898,7 @@ struct io_opaque_store {
 	u8 send_ubuf_flags;
 	struct io_opaque_unit_cache cache;
 	struct io_opaque_inventory *inventory;
+	struct io_opaque_inventory *dense_inventory;
 	unsigned long memlock_pages;
 	/*
 	 * The segments of the table of objects and of the table of streams, in lines of their own
@@ -1091,6 +1109,15 @@ io_opaque_chain_at(const struct io_opaque_data *data, u32 index)
 }
 
 int io_opaque_chain_validate(const struct io_opaque_data *data);
+int io_opaque_block_source_check(const struct io_opaque_data *data);
+bool io_opaque_content_stable(const struct io_opaque_data *data);
+struct io_opaque_req *io_opaque_req_alloc(struct io_kiocb *req,
+		struct io_opaque_store *store, u32 id, u16 cmd);
+int io_opaque_slot_reserve(struct io_opaque_req *op);
+void io_opaque_slot_unreserve(struct io_opaque_req *op);
+void io_opaque_create_release(struct io_opaque_req *op);
+int io_opaque_publish_locked(struct io_opaque_req *op, u64 *object_flags);
+bool io_opaque_block_consume(struct io_opaque_req *op);
 
 static inline struct io_opaque_extent *io_opaque_data_first(const struct io_opaque_data *data)
 {
@@ -1115,6 +1142,9 @@ struct io_opaque_extent *io_opaque_extent_new(struct io_opaque_store *store,
 					      unsigned int flags);
 struct io_opaque_data *io_opaque_data_new_owned(struct io_opaque_store *store,
 					       struct io_opaque_registration *registration);
+struct io_opaque_extent *io_opaque_extent_new_owned(
+	struct io_opaque_store *store, struct io_opaque_registration *registration,
+	struct page *page, u32 offset, u32 length, u64 start, unsigned int flags);
 struct io_opaque_data *io_opaque_data_new(struct io_opaque_store *store);
 void io_opaque_builder_index_init(struct io_opaque_store *store, struct io_opaque_data *data);
 void io_opaque_builder_index_append(struct io_opaque_store *store, struct io_opaque_data *data,
@@ -1133,6 +1163,12 @@ void io_opaque_unit_put(struct io_opaque_store *store, struct page *page);
 int io_opaque_inventory_init(struct io_opaque_store *store, u64 nr);
 void io_opaque_inventory_destroy(struct io_opaque_store *store);
 struct page *io_opaque_inventory_take(struct io_opaque_store *store);
+int io_opaque_dense_inventory_init(struct io_opaque_store *store, u64 nr, u32 order);
+struct page *io_opaque_inventory_take_order(struct io_opaque_store *store, u32 order);
+unsigned int io_opaque_inventory_take_bulk_order(struct io_opaque_store *store,
+		u32 order, struct page **pages, unsigned int nr);
+unsigned int io_opaque_inventory_take_bulk(struct io_opaque_store *store,
+		struct page **pages, unsigned int nr);
 void io_opaque_unit_drain(struct io_opaque_store *store);
 struct page *io_opaque_dest_page(struct io_opaque_store *store, u64 pages_left,
 				 unsigned int *order);

@@ -27,6 +27,8 @@
 #include <linux/part_stat.h>
 #include <linux/blktrace_api.h>
 
+#include <asm/barrier.h>
+
 #include "blk-throttle.h"
 #include "blk.h"
 #include "blk-mq-sched.h"
@@ -367,7 +369,8 @@ int disk_scan_partitions(struct gendisk *disk, blk_mode_t mode)
 
 	if (!disk_has_partscan(disk))
 		return -EINVAL;
-	if (disk->open_partitions)
+	/* Keep the ordinary fast refusal before potentially waiting to claim. */
+	if (READ_ONCE(disk->open_partitions))
 		return -EBUSY;
 
 	/*
@@ -383,7 +386,14 @@ int disk_scan_partitions(struct gendisk *disk, blk_mode_t mode)
 			return ret;
 	}
 
+	mutex_lock(&disk->open_mutex);
+	if (disk->raw_ro_file || disk->raw_rw_file || disk->open_partitions) {
+		ret = -EBUSY;
+		mutex_unlock(&disk->open_mutex);
+		goto abort_claiming;
+	}
 	set_bit(GD_NEED_PART_SCAN, &disk->state);
+	mutex_unlock(&disk->open_mutex);
 	file = bdev_file_open_by_dev(disk_devt(disk), mode & ~BLK_OPEN_EXCL,
 				     NULL, NULL);
 	if (IS_ERR(file))
@@ -396,7 +406,11 @@ int disk_scan_partitions(struct gendisk *disk, blk_mode_t mode)
 	 * and this will cause that re-assemble partitioned raid device will
 	 * creat partition for underlying disk.
 	 */
-	clear_bit(GD_NEED_PART_SCAN, &disk->state);
+	mutex_lock(&disk->open_mutex);
+	if (!disk->raw_ro_file && !disk->raw_rw_file)
+		clear_bit(GD_NEED_PART_SCAN, &disk->state);
+	mutex_unlock(&disk->open_mutex);
+abort_claiming:
 	if (!(mode & BLK_OPEN_EXCL))
 		bd_abort_claiming(disk->part0, disk_scan_partitions);
 	return ret;
@@ -421,6 +435,11 @@ static void add_disk_final(struct gendisk *disk)
 
 	blk_apply_bdi_limits(disk->bdi, &disk->queue->limits);
 	disk_add_events(disk);
+	/*
+	 * Pair with raw admission's acquire after the initial scan attempt ends;
+	 * this is not proof that the disk bytes lack a partition table.
+	 */
+	smp_mb__before_atomic();
 	set_bit(GD_ADDED, &disk->state);
 }
 

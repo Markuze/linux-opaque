@@ -286,8 +286,8 @@ static int io_opaque_config_check(const struct io_uring_opaque_config *config, u
 	    config->__resv1 || config->__resv2 || config->__resv3 ||
 	    !mem_is_zero(config->__resv, sizeof(config->__resv)))
 		return -EINVAL;
-	if (config->dense_order || config->dense_bytes)
-		return -EOPNOTSUPP;
+	if (!!config->dense_order != !!config->dense_bytes)
+		return -EINVAL;
 	return 0;
 }
 

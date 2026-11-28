@@ -295,12 +295,56 @@ int io_opaque_recv_authorize(struct io_kiocb *req, struct file *file,
 	return ret;
 }
 
+/* Forced budget/demand/terminal wake: unlike data arrival, never filtered. */
+static void io_opaque_collect_wake(struct io_opaque_stream *stream)
+{
+	struct socket *sock = sock_from_file(stream->file);
+
+	atomic_set(&stream->collect_ready, 1);
+	wake_up_interruptible_poll(sk_sleep(sock->sk), POLL_RX_OWNER);
+}
+
+static bool io_opaque_hold_open(struct io_opaque_stream *stream, struct sock *sk)
+{
+	if (!READ_ONCE(stream->hold) || READ_ONCE(stream->wanted) ||
+	    READ_ONCE(stream->closed) || READ_ONCE(stream->error) ||
+	    atomic_read(&stream->terminal_error) || READ_ONCE(sk->sk_err))
+		return true;
+	return (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN) &&
+		!READ_ONCE(stream->fin_held);
+}
+
+static void io_opaque_hold_update(struct io_opaque_stream *stream)
+{
+	bool was = stream->wanted, wanted;
+
+	lockdep_assert_held(&stream->lock);
+	if (!stream->hold)
+		return;
+	wanted = stream->closed || !RB_EMPTY_ROOT(&stream->decisions.rb_root) ||
+		 !list_empty(&stream->reads) || stream->recv_arm;
+	WRITE_ONCE(stream->wanted, wanted);
+	if (wanted && !was)
+		io_opaque_collect_wake(stream);
+}
+
+/* Only an attached, validated collector may suppress native readiness. */
+bool io_opaque_collect_hold(struct io_kiocb *req)
+{
+	struct io_opaque_req *op = req->async_data;
+
+	return req->opcode == IORING_OP_OPAQUE_COLLECT && op && op->stream &&
+		READ_ONCE(op->stream->hold) && !READ_ONCE(op->stream->wanted);
+}
+
 /* A DISCARD at the capture cursor consumes TCP bytes without allocating. */
 static void io_opaque_data_ready(struct sock *sk, void *data)
 {
 	struct io_opaque_stream *stream = data;
 
 	/* sk_callback_lock pins stream. Never take stream/socket locks here. */
+	if (!io_opaque_hold_open(stream, sk))
+		return;
 	atomic_set(&stream->collect_ready, 1);
 	wake_up_interruptible_poll(sk_sleep(sk), POLL_RX_OWNER);
 }
@@ -310,7 +354,7 @@ static void io_opaque_receive_error(struct sock *sk, void *data, int error)
 	struct io_opaque_stream *stream = data;
 
 	atomic_cmpxchg(&stream->terminal_error, 0, error);
-	io_opaque_data_ready(sk, stream);
+	io_opaque_collect_wake(stream);
 }
 
 __poll_t io_opaque_collect_poll(struct io_kiocb *req)
@@ -324,7 +368,12 @@ __poll_t io_opaque_collect_poll(struct io_kiocb *req)
 			return EPOLLIN;
 		return op->collect_flags & IORING_RECVSEND_POLL_FIRST ? 0 : EPOLLIN;
 	}
-	return atomic_read(&op->stream->collect_ready) ? EPOLLIN : 0;
+	if (atomic_read(&op->stream->collect_ready))
+		return EPOLLIN;
+	if (READ_ONCE(op->stream->hold) &&
+	    !READ_ONCE(op->stream->wanted) && io_opaque_hold_open(op->stream, sock->sk))
+		return EPOLLIN;
+	return 0;
 }
 
 __poll_t io_opaque_poll_mask(struct io_kiocb *req)
@@ -393,9 +442,6 @@ static bool io_opaque_wake_budget(struct io_opaque_store *store)
 	guard(spinlock)(&store->wait_lock);
 	stopped = READ_ONCE(store->dead);
 	list_for_each_entry_safe(op, next, &store->budget_waits, wait) {
-		/* The stream reference outlives wait removal and pre-CQE file release. */
-		struct socket *sock = sock_from_file(op->stream->file);
-
 		if (!stopped && !READ_ONCE(op->stream->closed)) {
 			if (time_before(now, op->retry_at)) {
 				delay = min(delay, op->retry_at - now);
@@ -414,7 +460,7 @@ static bool io_opaque_wake_budget(struct io_opaque_store *store)
 		/* A wake is not a reservation; the collector rechecks on entry. */
 		woken++;
 		/* Native multishot polling also observes FIN, RST and urgent data. */
-		io_opaque_data_ready(sock->sk, op->stream);
+		io_opaque_collect_wake(op->stream);
 	}
 	if (!stopped && delay != MAX_JIFFY_OFFSET)
 		queue_delayed_work(system_dfl_wq, &store->retry_work, delay);
@@ -439,7 +485,6 @@ static void io_opaque_retry_work(struct work_struct *work)
 static void io_opaque_wake_stream(struct io_opaque_stream *stream)
 {
 	struct io_opaque_req *op = stream->collector;
-	struct socket *sock = sock_from_file(stream->file);
 	bool coalesce;
 
 	lockdep_assert_held(&stream->lock);
@@ -471,7 +516,7 @@ static void io_opaque_wake_stream(struct io_opaque_stream *stream)
 	 * capture. Higher lowat and terminal nudges must not coalesce.
 	 */
 	stream->collector_wake_pending = stream->collector_polled && coalesce;
-	io_opaque_data_ready(sock->sk, stream);
+	io_opaque_collect_wake(stream);
 }
 
 int io_opaque_memory_mode(struct io_opaque_store *store)
@@ -909,6 +954,7 @@ static struct io_opaque_extent *io_opaque_extent_make(struct io_opaque_store *st
 		goto uncharge_memcg;
 	}
 	refcount_set(&chunk->backing.refs, 1);
+	atomic64_set(&chunk->backing.release_state, 0);
 	chunk->backing.page = compound_head(page);
 	chunk->backing.charge = charge;
 	/* The reference of the caller passes to the backing; the caller may set another kind. */
@@ -940,7 +986,7 @@ struct io_opaque_extent *io_opaque_extent_new(struct io_opaque_store *store,
 	return io_opaque_extent_make(store, NULL, NULL, page, offset, length, start, flags);
 }
 
-static struct io_opaque_extent *io_opaque_extent_new_owned(struct io_opaque_store *store,
+struct io_opaque_extent *io_opaque_extent_new_owned(struct io_opaque_store *store,
 			struct io_opaque_registration *registration, struct page *page,
 			u32 offset, u32 length, u64 start, unsigned int flags)
 {
@@ -1044,6 +1090,28 @@ static void io_opaque_standalone_put(struct io_opaque_store *store,
 	io_opaque_chunk_recycle(store, container_of(extent, struct io_opaque_chunk, extent));
 }
 
+/*
+ * A live source extent prevents zero/reuse until the new reference is taken.
+ * Serialize before publishing sharing, including sharing that later ends.
+ * The same-word RMW makes an in-flight fast pin/finisher either precede this
+ * transition or retry under transient_lock. Never turn this root fast again.
+ */
+static void io_opaque_backing_get(struct io_opaque_backing *backing)
+{
+	atomic64_or(IO_OPAQUE_RELEASE_SERIALIZED | IO_OPAQUE_RELEASE_SHARED,
+		    &backing->release_state);
+	refcount_inc(&backing->refs);
+}
+
+/* Absence of a tag, mapping or extra ref is not a private-ownership proof. */
+static bool io_opaque_release_private(struct io_opaque_store *store,
+				      struct io_opaque_backing *backing)
+{
+	return backing->block_private && !store->maio && !backing->area &&
+	       backing->ref == IO_OPAQUE_REF_UNIT && backing->units == 1 &&
+	       refcount_read(&backing->refs) == 1;
+}
+
 /* A prepared put pins root metadata until all prepared puts have finished. */
 static u64 io_opaque_backing_done(struct io_opaque_store *store,
 				  struct io_opaque_backing *backing, bool released)
@@ -1052,11 +1120,34 @@ static u64 io_opaque_backing_done(struct io_opaque_store *store,
 	struct io_opaque_handoff *handoff, *wake = NULL;
 	u64 charge = released ? backing->charge : 0;
 	bool recycle;
+	s64 state = atomic64_read(&backing->release_state);
+
+	while (!(state & IO_OPAQUE_RELEASE_SERIALIZED)) {
+		s64 next;
+
+		if (WARN_ON_ONCE(!(state & IO_OPAQUE_RELEASE_PINS)))
+			return charge;
+		next = (state - 1) | (released ? IO_OPAQUE_RELEASE_DONE : 0);
+		/* Publish physical return before DONE and acquire prior finishers
+		 * before recycle. Our pin prevents reuse across a failed CAS.
+		 */
+		if (!atomic64_try_cmpxchg(&backing->release_state, &state, next))
+			continue;
+		/* A nonfinal finisher must never touch the root after dropping its pin. */
+		if (next != IO_OPAQUE_RELEASE_DONE)
+			return charge;
+		goto recycle_root;
+	}
 
 	spin_lock(&store->transient_lock);
+	/* Corrupt pin accounting must not borrow into the mode bits or owner count. */
+	if (WARN_ON_ONCE(!io_opaque_release_pins(backing))) {
+		spin_unlock(&store->transient_lock);
+		return charge;
+	}
 	handoff = backing->handoff;
 	if (released)
-		backing->release_done = true;
+		atomic64_or(IO_OPAQUE_RELEASE_DONE, &backing->release_state);
 	if (handoff && handoff->active) {
 		handoff->released += charge;
 		charge = 0;
@@ -1065,8 +1156,8 @@ static u64 io_opaque_backing_done(struct io_opaque_store *store,
 			wake = handoff;
 		}
 	}
-	WARN_ON_ONCE(!backing->release_prepared);
-	recycle = !--backing->release_prepared && backing->release_done;
+	state = atomic64_dec_return(&backing->release_state);
+	recycle = !(state & IO_OPAQUE_RELEASE_PINS) && (state & IO_OPAQUE_RELEASE_DONE);
 	spin_unlock(&store->transient_lock);
 	if (wake) {
 		wake_up_all(&wake->wait);
@@ -1075,6 +1166,7 @@ static u64 io_opaque_backing_done(struct io_opaque_store *store,
 	if (!recycle)
 		return charge;
 	io_opaque_handoff_put(store, handoff);
+recycle_root:
 	if (store->chunk_pool) {
 		io_opaque_chunk_recycle(store, chunk);
 		return charge;
@@ -1114,9 +1206,16 @@ static u64 io_opaque_extent_release(struct io_opaque_store *store, struct io_opa
 	if (own)
 		charge += io_opaque_block_put(own, 1);
 	if (!refcount_dec_not_one(&backing->refs)) {
-		spin_lock(&store->transient_lock);
-		last = refcount_dec_and_test(&backing->refs);
-		spin_unlock(&store->transient_lock);
+		if (atomic64_read(&backing->release_state) & IO_OPAQUE_RELEASE_SERIALIZED) {
+			spin_lock(&store->transient_lock);
+			last = refcount_dec_and_test(&backing->refs);
+			spin_unlock(&store->transient_lock);
+		} else {
+			/* A serializer still owns an extent; our metadata pin covers
+			 * physical return until done joins its accounting.
+			 */
+			last = refcount_dec_and_test(&backing->refs);
+		}
 	}
 	if (last) {
 		if (backing->accounted)
@@ -1292,11 +1391,23 @@ void io_opaque_handoff_put(struct io_opaque_store *store, struct io_opaque_hando
 	spin_unlock(&store->transient_lock);
 }
 
-/* The caller must keep the backing alive; these do not yet pin its root. */
+/* The caller's live extent protects the root until its metadata pin is installed. */
 void io_opaque_release_prepare(struct io_opaque_store *store, struct io_opaque_backing *backing)
 {
+	s64 state = atomic64_read(&backing->release_state);
+
+	if (io_opaque_release_private(store, backing)) {
+		while (!(state & IO_OPAQUE_RELEASE_SERIALIZED)) {
+			if (atomic64_try_cmpxchg(&backing->release_state, &state, state + 1))
+				return;
+		}
+	}
 	spin_lock(&store->transient_lock);
-	backing->release_prepared++;
+	/* Unknown/provider/mapped roots and every prior serializer stay slow.
+	 * A tagger uses this same word before adopting the prepared pin count.
+	 */
+	atomic64_or(IO_OPAQUE_RELEASE_SERIALIZED, &backing->release_state);
+	atomic64_inc(&backing->release_state);
 	if (backing->handoff && backing->handoff->active)
 		backing->handoff->pending++;
 	spin_unlock(&store->transient_lock);
@@ -1590,6 +1701,19 @@ int io_opaque_chain_validate(const struct io_opaque_data *data)
 	       length == data->length ? 0 : -EIO;
 }
 
+static void io_opaque_data_prepare_extent(struct io_opaque_store *store,
+					  struct io_opaque_extent *extent, bool undo, bool gc)
+{
+	/* sent may have changed since prepare: undo must also fence GC roots. */
+	if (gc)
+		atomic64_or(IO_OPAQUE_RELEASE_SERIALIZED | IO_OPAQUE_RELEASE_GC,
+			    &extent->backing->release_state);
+	if (undo)
+		io_opaque_release_unprepare(store, extent->backing);
+	else
+		io_opaque_release_prepare(store, extent->backing);
+}
+
 /* Owner tags remain stable while the caller's version reference is held.
  * Scanning them also covers unreachable records in malformed builders/chains.
  */
@@ -1597,6 +1721,7 @@ static void io_opaque_data_prepare(struct io_opaque_store *store,
 				   struct io_opaque_data *data, bool undo, bool damaged)
 {
 	struct io_opaque_extent *extent;
+	bool gc = store->maio && data->pooled && data->mapped && READ_ONCE(data->sent);
 
 	if (store->chunk_pool && damaged) {
 		struct io_opaque_chunk *pool = store->chunk_pool;
@@ -1606,10 +1731,7 @@ static void io_opaque_data_prepare(struct io_opaque_store *store,
 			extent = &pool[i].extent;
 			if (READ_ONCE(extent->owner) != data)
 				continue;
-			if (undo)
-				io_opaque_release_unprepare(store, extent->backing);
-			else
-				io_opaque_release_prepare(store, extent->backing);
+			io_opaque_data_prepare_extent(store, extent, undo, gc);
 			found++;
 		}
 		WARN_ON_ONCE(found != data->owned);
@@ -1617,20 +1739,12 @@ static void io_opaque_data_prepare(struct io_opaque_store *store,
 	}
 	if (data->extent_indexed) {
 		for (extent = io_opaque_data_first(data); extent;
-		     extent = io_opaque_data_next(data, extent)) {
-			if (undo)
-				io_opaque_release_unprepare(store, extent->backing);
-			else
-				io_opaque_release_prepare(store, extent->backing);
-		}
+		     extent = io_opaque_data_next(data, extent))
+			io_opaque_data_prepare_extent(store, extent, undo, gc);
 		return;
 	}
-	list_for_each_entry(extent, &data->extents, list) {
-		if (undo)
-			io_opaque_release_unprepare(store, extent->backing);
-		else
-			io_opaque_release_prepare(store, extent->backing);
-	}
+	list_for_each_entry(extent, &data->extents, list)
+		io_opaque_data_prepare_extent(store, extent, undo, gc);
 }
 
 static u64 io_opaque_data_destroy_prepared(struct io_opaque_store *store,
@@ -1708,13 +1822,13 @@ retry:
 		(data->extent_indexed ? io_opaque_chain_validate(data) :
 		 !io_opaque_builder_valid(store, data));
 	io_opaque_data_prepare(store, data, false, damaged);
-	spin_lock(&store->transient_lock);
+	/* Only a successful atomic 1->0 excludes new inc-not-zero pins.
+	 * Failure leaves our reference live, covering every root through undo.
+	 */
 	if (!refcount_dec_if_one(&data->refs)) {
-		spin_unlock(&store->transient_lock);
 		io_opaque_data_prepare(store, data, true, damaged);
 		goto retry;
 	}
-	spin_unlock(&store->transient_lock);
 	smp_acquire__after_ctrl_dep();
 	/* Enqueue before undoing the announcement would let the worker recycle
 	 * metadata under this caller. Undo first; rejected enrollment prepares anew. */
@@ -1764,7 +1878,7 @@ static int io_opaque_handoff_tags(struct io_opaque_req *op, bool remove)
 		spin_lock(&store->transient_lock);
 		if (remove) {
 			if (backing->handoff == handoff) {
-				handoff->pending -= backing->release_prepared;
+				handoff->pending -= io_opaque_release_pins(backing);
 				backing->handoff = NULL;
 				old = handoff;
 			}
@@ -1774,9 +1888,13 @@ static int io_opaque_handoff_tags(struct io_opaque_req *op, bool remove)
 				old = NULL;
 				conflict = true;
 			} else {
+				/* Adopt all fast pins before installing the owner tag.
+				 * Serialization stays sticky even after the tag is inactive.
+				 */
+				atomic64_or(IO_OPAQUE_RELEASE_SERIALIZED, &backing->release_state);
 				refcount_inc(&handoff->refs);
 				backing->handoff = handoff;
-				handoff->pending += backing->release_prepared;
+				handoff->pending += io_opaque_release_pins(backing);
 			}
 		}
 		spin_unlock(&store->transient_lock);
@@ -2321,7 +2439,7 @@ static struct io_opaque_data *io_opaque_detach(struct io_opaque_store *store,
  */
 
 /* Reserve a slot for a new handle, or fail immediately when the fixed table is full. */
-static int io_opaque_slot_reserve(struct io_opaque_req *op)
+int io_opaque_slot_reserve(struct io_opaque_req *op)
 {
 	struct io_opaque_store *store = op->store;
 	struct io_opaque_slot *slot;
@@ -2519,6 +2637,7 @@ static bool io_opaque_stream_extent_valid(struct io_opaque_stream *stream,
 
 /* Request-local proof: no persistent flag can outlive a stream-lock interval. */
 struct io_opaque_stream_walk {
+	u32 remaining;
 	u32 index;
 	u32 previous;
 	u64 end;
@@ -2527,6 +2646,7 @@ struct io_opaque_stream_walk {
 static struct io_opaque_stream_walk io_opaque_stream_walk_begin(struct io_opaque_stream *stream)
 {
 	return (struct io_opaque_stream_walk) {
+		.remaining = stream->store->nr_chunk_pool,
 		.index = stream->first, .previous = IO_OPAQUE_CHAIN_END,
 	};
 }
@@ -2542,6 +2662,9 @@ static bool io_opaque_stream_walk_valid(struct io_opaque_stream *stream,
 		return false;
 	if (!stream->store || !stream->store->chunk_pool)
 		return true;
+	if (!walk->remaining)
+		return io_opaque_stream_corrupt(stream);
+	walk->remaining--;
 	/* Only a same-request, unchanged prefix may reuse its own-record proof. */
 	if (prevalidated)
 		end = extent->start + extent->length;
@@ -2709,6 +2832,11 @@ static void io_opaque_stream_extents_free(struct io_opaque_stream *stream)
 		io_opaque_extents_free(store, &stream->extents);
 		return;
 	}
+	if (!stream->owned && !stream->corrupt &&
+	    stream->first == IO_OPAQUE_CHAIN_END && stream->last == IO_OPAQUE_CHAIN_END) {
+		stream->first = stream->last = IO_OPAQUE_CHAIN_END;
+		return;
+	}
 	if (io_opaque_stream_valid(stream)) {
 		struct io_opaque_extent *extent, *next;
 
@@ -2807,8 +2935,8 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 	struct io_zcrx_ifq *maio = NULL;
 	struct io_opaque_store *store;
 	struct mem_cgroup *old;
-	u64 version_pages, inventory_pages, lock_bytes, lock_pages;
-	u32 version_count, head_count, chunk_count, inventory_count;
+	u64 version_pages, inventory_pages, lock_bytes, lock_pages, dense_pages = 0;
+	u32 version_count, head_count, chunk_count, inventory_count, dense_count = 0;
 	int ret;
 
 	if ((cfg.flags & ~IORING_OPAQUE_CFG_MAIO) || cfg.__resv1 ||
@@ -2817,7 +2945,11 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 	    (cfg.zcrx_id && !(cfg.flags & IORING_OPAQUE_CFG_MAIO)) ||
 	    !mem_is_zero(cfg.__resv, sizeof(cfg.__resv)))
 		return ERR_PTR(-EINVAL);
-	if (cfg.dense_order || cfg.dense_bytes)
+	if (!!cfg.dense_order != !!cfg.dense_bytes ||
+	    cfg.dense_order > IO_OPAQUE_MAX_ORDER ||
+	    (cfg.dense_order && !IS_ALIGNED(cfg.dense_bytes, PAGE_SIZE << cfg.dense_order)))
+		return ERR_PTR(-EINVAL);
+	if (cfg.dense_order && (cfg.flags & IORING_OPAQUE_CFG_MAIO))
 		return ERR_PTR(-EOPNOTSUPP);
 	/* Fixed capacities derive from hard_limit; setup is charged to memcg. */
 	if (!cfg.hard_limit ||
@@ -2849,6 +2981,15 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 	/* Versions include detached pins, inspection snapshots and replacement copies. */
 	version_pages = cfg.hard_limit >> PAGE_SHIFT;
 	inventory_pages = (cfg.hard_limit - cfg.reply_reserve) >> PAGE_SHIFT;
+	if (cfg.dense_order) {
+		u64 floor = max_t(u64, 16, DIV_ROUND_UP_ULL(cfg.max_object_size, PAGE_SIZE) + 1);
+
+		dense_pages = cfg.dense_bytes >> PAGE_SHIFT;
+		if (dense_pages >= inventory_pages || inventory_pages - dense_pages < floor)
+			return ERR_PTR(-EINVAL);
+		if (io_opaque_page_mag_capacity(dense_pages >> cfg.dense_order, &dense_count))
+			return ERR_PTR(-ENOMEM);
+	}
 	/* Physical inventories include the full possible-CPU cache-stock bound.
 	 * Logical byte admission still uses hard_limit/reply_reserve/headroom via
 	 * io_opaque_charge(): surplus pages never enlarge the data budget. They
@@ -2858,7 +2999,9 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 	 */
 	if (check_add_overflow(cfg.hard_limit, cfg.hard_limit - cfg.reply_reserve,
 			       &lock_bytes) ||
-	    check_add_overflow(lock_bytes, io_opaque_page_mag_stock() << PAGE_SHIFT, &lock_bytes))
+	    check_add_overflow(lock_bytes, io_opaque_page_mag_stock() << PAGE_SHIFT, &lock_bytes) ||
+	    (dense_pages && check_add_overflow(lock_bytes,
+		io_opaque_page_mag_stock() << (PAGE_SHIFT + cfg.dense_order), &lock_bytes)))
 		return ERR_PTR(-EOVERFLOW);
 	lock_pages = lock_bytes >> PAGE_SHIFT;
 	if (lock_pages > ULONG_MAX)
@@ -2871,7 +3014,7 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 	 */
 	if (io_opaque_mag_capacity(version_count, &head_count) ||
 	    io_opaque_mag_capacity((u64)version_count * 2, &chunk_count) ||
-	    io_opaque_page_mag_capacity(inventory_pages, &inventory_count))
+	    io_opaque_page_mag_capacity(inventory_pages - dense_pages, &inventory_count))
 		return ERR_PTR(-ENOMEM);
 	/* Reject impossible version arrays before allocating any table segment. */
 	if (array_size(head_count, sizeof(struct io_opaque_data)) > INT_MAX ||
@@ -2941,6 +3084,8 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 	ret = io_opaque_retention_reserve(store);
 	if (!ret)
 		ret = io_opaque_inventory_init(store, inventory_count);
+	if (!ret && dense_count)
+		ret = io_opaque_dense_inventory_init(store, dense_count, cfg.dense_order);
 	if (!ret)
 		ret = io_opaque_tables_init_fixed(store, max_t(u32, 16, version_pages),
 					 max_t(u32, 1024, version_pages));
@@ -3213,7 +3358,7 @@ static struct io_opaque_req *io_opaque_req_get(struct io_kiocb *req,
 	return op;
 }
 
-static struct io_opaque_req *io_opaque_req_alloc(struct io_kiocb *req,
+struct io_opaque_req *io_opaque_req_alloc(struct io_kiocb *req,
 						 struct io_opaque_store *store, u32 id,
 						 u16 cmd)
 {
@@ -3236,6 +3381,8 @@ static struct io_opaque_req *io_opaque_req_alloc(struct io_kiocb *req,
 		op->slot_reserved = false;
 		op->consumed = false;
 		op->resolved = false;
+		op->block = NULL;
+		op->block_blkcg = NULL;
 	} else {
 		/* Not the vector block, which a recycled request brings along. */
 		memset(op, 0, offsetof(struct io_opaque_req, vec));
@@ -3332,7 +3479,7 @@ io_opaque_split_checked(struct io_opaque_store *store, struct io_opaque_extent *
 	right->embedded = false;
 	right->pooled = !!store->chunk_pool;
 	right->secondary = false;
-	refcount_inc(&right->backing->refs);
+	io_opaque_backing_get(right->backing);
 	right->start = at;
 	right->offset += left;
 	right->length -= left;
@@ -3445,7 +3592,7 @@ static int io_opaque_snapshot_owned(struct io_opaque_req *op,
 		copy->embedded = false;
 		copy->pooled = !!op->store->chunk_pool;
 		copy->secondary = false;
-		refcount_inc(&copy->backing->refs);
+	io_opaque_backing_get(copy->backing);
 		copy->start = first - op->offset;
 		copy->offset += first - extent->start;
 		copy->length = last - first;
@@ -3483,6 +3630,496 @@ static void io_opaque_recv_split(struct io_opaque_stream *stream,
  * an unlock, so each step re-proves that pointer; a proof is never reused
  * across arms, and the cursor path does not walk from the head.
  */
+
+static u64 io_opaque_dense_left(struct io_opaque_req *op);
+static struct io_opaque_req *io_opaque_capture_keep(struct io_opaque_stream *stream);
+static struct io_opaque_extent *io_opaque_capture_tail(struct io_opaque_stream *stream);
+static struct page *io_opaque_capture_alloc_page(void);
+
+/* Bytes a copied backing (an order-0 page or a dense folio) still has room for. */
+static u32 io_opaque_backing_room(const struct io_opaque_backing *backing)
+{
+	u32 size = page_size(backing->page);
+
+	return backing->filled < size ? size - backing->filled : 0;
+}
+
+/* The dense pool's folio size, or 0 without one. */
+static u32 io_opaque_dense_folio(struct io_opaque_store *store)
+{
+	return store->dense_inventory ? PAGE_SIZE << store->dense_inventory->order : 0;
+}
+
+/*
+ * What io_opaque_copy_page() took, for io_opaque_copy_page_put(): the page,
+ * its charge, always page_size(page) once taken, and how much of that came
+ * from the request's reservation. After -ENOBUFS, @need is the budget the
+ * copy waits for: PAGE_SIZE, or a dense folio's size.
+ */
+struct io_opaque_copy_take {
+	struct page *page;
+	u32 charged;
+	u32 reserved;
+	u32 need;
+};
+
+static void io_opaque_copy_page_put(struct io_opaque_store *store, struct io_opaque_req *op,
+				    struct io_opaque_copy_take *t);
+
+/* Charge @size more: from a dense @op's reservation if it holds that much, else the store. */
+static bool io_opaque_copy_charge(struct io_opaque_store *store, struct io_opaque_req *op,
+				  bool dense, u32 size, struct io_opaque_copy_take *t)
+{
+	if (dense && op->create_reserved >= size) {
+		op->create_reserved -= size;
+		t->reserved += size;
+	} else if (!io_opaque_charge(store, size, true)) {
+		return false;
+	}
+	t->charged += size;
+	return true;
+}
+
+static void io_opaque_copy_uncharge(struct io_opaque_store *store, struct io_opaque_req *op,
+				    struct io_opaque_copy_take *t)
+{
+	if (t->reserved)
+		op->create_reserved += t->reserved;
+	if (t->charged > t->reserved)
+		io_opaque_uncharge(store, t->charged - t->reserved);
+	t->charged = 0;
+	t->reserved = 0;
+}
+
+/* A folio for dense @op: its cache, refilled in bulk on the @head path, or the pool. */
+static struct page *io_opaque_take_folio(struct io_opaque_store *store,
+					 struct io_opaque_req *op, bool head)
+{
+	unsigned int order = store->dense_inventory->order;
+
+	if (head && !op->nr_dense_folios) {
+		u64 want = min_t(u64, io_opaque_dense_left(op) >> (PAGE_SHIFT + order),
+				 ARRAY_SIZE(op->dense_folios));
+
+		op->nr_dense_folios = io_opaque_inventory_take_bulk_order(store, order,
+									  op->dense_folios, want);
+	}
+	if (op->nr_dense_folios)
+		return op->dense_folios[--op->nr_dense_folios];
+	return io_opaque_inventory_take_order(store, order);
+}
+
+/*
+ * An order-0 page: a dense @op's cache, refilled in bulk on the @head path,
+ * or the pool. A dense object reaches here for its tail (under one folio
+ * left), so the bulk is the tail's pages; or when it could not have a folio
+ * (no dense pool, budget, or an empty dense pool), and then up to 16 as
+ * before the dense pool existed.
+ */
+static struct page *io_opaque_take_page(struct io_opaque_store *store,
+					struct io_opaque_req *op, bool dense, bool head)
+{
+	if (dense && head && !op->nr_dense_pages) {
+		u64 want = min_t(u64, io_opaque_dense_left(op) >> PAGE_SHIFT,
+				 ARRAY_SIZE(op->dense_pages));
+
+		op->nr_dense_pages = io_opaque_inventory_take_bulk(store, op->dense_pages, want);
+	}
+	if (dense && op->nr_dense_pages)
+		return op->dense_pages[--op->nr_dense_pages];
+	return io_opaque_inventory_take(store);
+}
+
+/*
+ * A fresh, charged page for a copy, in @t. Without a dense RECV_OBJECT this
+ * is one PAGE_SIZE charge and one order-0 take, as always. A dense one:
+ * - the @head (capture) path first makes its one reservation of the object's
+ *   remaining pages, best effort;
+ * - while a whole dense folio of the object remains, a folio charged its
+ *   size; a folio charge that does not fit, or an empty dense pool, falls
+ *   back to an order-0 page (rev 4 §7.5);
+ * - otherwise an order-0 page charged PAGE_SIZE.
+ * Charges come from the reservation while it holds them. An order-0 need
+ * that finds the order-0 pool empty takes a dense folio instead, charged
+ * whole. -ENOBUFS when a PAGE_SIZE charge fails, or when that folio's charge
+ * does not fit but could once budget is released (@t->need is then the
+ * folio's size, and a dense request's unused reservation is released: the
+ * budget wait waits for it and a held prefix is returned, as for any budget
+ * failure); -ENOMEM when no pool can supply a page (after
+ * the single take's sweep), or the folio exceeds the receive limit.
+ */
+static bool io_opaque_dense_request(const struct io_opaque_store *store,
+				    const struct io_opaque_req *op)
+{
+	return op && op->store == store && op->op == IORING_OPAQUE_RECV_OBJECT &&
+		op->dense_recv && !store->rx && !store->maio &&
+		!(store->config.flags & IORING_OPAQUE_CFG_MAIO) &&
+		store->fixed_tables && store->inventory && store->chunk_pool;
+}
+
+/* Exact setup-inventory identity, not a guess from page flags or a plain pin. */
+static bool io_opaque_dense_page(const struct io_opaque_store *store, struct page *page)
+{
+	const struct io_opaque_inventory *inv;
+	unsigned long index;
+
+	if (!page || compound_head(page) != page || page_pool_page_is_pp(page))
+		return false;
+	inv = compound_order(page) ? store->dense_inventory : store->inventory;
+	index = page_private(page) - 1;
+	return inv && inv->order == compound_order(page) && index < inv->nr &&
+		inv->entries[index].page == page;
+}
+
+static int io_opaque_copy_page(struct io_opaque_store *store, struct io_opaque_req *op,
+			       bool head, struct io_opaque_copy_take *t)
+{
+	bool dense = op && op->dense_recv;
+	u32 folio;
+	struct page *page = NULL;
+
+	memset(t, 0, sizeof(*t));
+	/* Reject inconsistent internal state before charging or taking a provider page. */
+	if (op && !io_opaque_dense_request(store, op))
+		return -EOPNOTSUPP;
+	folio = dense ? io_opaque_dense_folio(store) : 0;
+	if (store->maio) {
+		u64 off;
+
+		t->need = PAGE_SIZE;
+		if (!io_opaque_copy_charge(store, op, false, PAGE_SIZE, t))
+			return -ENOBUFS;
+		page = io_zcrx_maio_copy_page(store->maio, &off);
+		if (!page) {
+			io_opaque_copy_uncharge(store, op, t);
+			return -ENOMEM;
+		}
+		goto taken;
+	}
+	if (dense && head && !op->dense_reserve_tried) {
+		u64 left = io_opaque_dense_left(op);
+
+		op->dense_reserve_tried = true;
+		if (left > PAGE_SIZE && io_opaque_charge(store, left, true)) {
+			op->create_reserved = left;
+		}
+	}
+	if (folio && io_opaque_dense_left(op) >= folio) {
+		if (io_opaque_copy_charge(store, op, true, folio, t)) {
+			page = io_opaque_take_folio(store, op, head);
+			if (page) {
+				goto taken;
+			}
+			io_opaque_copy_uncharge(store, op, t);
+		}
+	}
+	t->need = PAGE_SIZE;
+	if (!io_opaque_copy_charge(store, op, dense, PAGE_SIZE, t))
+		return -ENOBUFS;
+	if (store->inventory) {
+		page = io_opaque_take_page(store, op, dense, head);
+		if (!page && store->dense_inventory) {
+			u32 size = PAGE_SIZE << store->dense_inventory->order;
+
+			/* The folio first: only an existing one makes this a budget shortfall. */
+			page = dense ? io_opaque_take_folio(store, op, false) :
+			       io_opaque_inventory_take_order(store, store->dense_inventory->order);
+			if (page && !io_opaque_copy_charge(store, op, dense, size - PAGE_SIZE, t)) {
+				t->page = page;
+				io_opaque_copy_page_put(store, op, t);
+				if (size > io_opaque_rx_limit(store))
+					return -ENOMEM;
+				/*
+				 * The budget wait counts this request's unused reservation
+				 * as used, so with it held a folio's need might never be
+				 * met. It is best effort: give it back, as a failed head
+				 * reservation leaves it (a prefix holder's restore would).
+				 */
+				if (dense && op->create_reserved) {
+					io_opaque_uncharge(store, op->create_reserved);
+					op->create_reserved = 0;
+				}
+				t->need = size;
+				return -ENOBUFS;
+			}
+		}
+	} else if (!store->retention_reserved) {
+		page = io_opaque_capture_alloc_page();
+	}
+	if (!page) {
+		io_opaque_copy_uncharge(store, op, t);
+		return -ENOMEM;
+	}
+taken:
+	/* The backing will be charged page_size(page) at release: it must match. */
+	WARN_ON_ONCE(t->charged != page_size(page));
+	t->page = page;
+	return 0;
+}
+
+
+/*
+ * skb_copy_bits() for @len bytes at @offset of @skb's linear part and page
+ * fragments, each piece through copy_mc_to_kernel(). A frag_list child is
+ * never reached here: capture recurses into it. -EFAULT, as skb_copy_bits()
+ * gives, if the range is outside the head and fragments or a copy was cut
+ * short; the caller then appends nothing.
+ */
+static int io_opaque_skb_copy(const struct sk_buff *skb, u32 offset, void *to, u32 len)
+{
+	u32 head = skb_headlen(skb), start = head, n;
+	int i;
+
+	if (len > skb_pagelen(skb) || offset > skb_pagelen(skb) - len)
+		return -EFAULT;
+	if (offset < head) {
+		n = min(head - offset, len);
+		if (copy_mc_to_kernel(to, skb->data + offset, n))
+			return -EFAULT;
+		to += n;
+		offset += n;
+		len -= n;
+	}
+	for (i = 0; len && i < skb_shinfo(skb)->nr_frags; i++) {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+		u32 size = skb_frag_size(frag), p_off, p_len, copied;
+		struct page *p;
+
+		if (offset >= start + size) {
+			start += size;
+			continue;
+		}
+		n = min(start + size - offset, len);
+		skb_frag_foreach_page(frag, skb_frag_off(frag) + offset - start, n,
+				      p, p_off, p_len, copied) {
+			void *vaddr = kmap_local_page(p);
+			unsigned long left = copy_mc_to_kernel(to + copied, vaddr + p_off, p_len);
+
+			kunmap_local(vaddr);
+			if (left)
+				return -EFAULT;
+		}
+		to += n;
+		offset += n;
+		len -= n;
+		start += size;
+	}
+	return 0;
+}
+
+/*
+ * @len bytes at @offset of @skb into @page, a page or a folio's head, at
+ * byte @pos: one subpage at a time, each through io_opaque_skb_copy().
+ */
+static int io_opaque_copy_to_backing(struct page *page, u32 pos, const struct sk_buff *skb,
+				     u32 offset, u32 len)
+{
+	u64 size = page_size(page);
+
+	if (pos > size || len > size - pos)
+		return -EFAULT;
+	while (len) {
+		u32 n = min_t(u32, len, PAGE_SIZE - offset_in_page(pos));
+		void *to = kmap_local_page(page + (pos >> PAGE_SHIFT));
+		int ret = io_opaque_skb_copy(skb, offset, to + offset_in_page(pos), n);
+
+		kunmap_local(to);
+		if (ret)
+			return ret;
+		pos += n;
+		offset += n;
+		len -= n;
+	}
+	return 0;
+}
+
+/*
+ * Undo io_opaque_copy_page() for a page that was not appended: back to a
+ * dense request's cache of its order, or its pool; then the charge.
+ */
+static void io_opaque_copy_page_put(struct io_opaque_store *store, struct io_opaque_req *op,
+				    struct io_opaque_copy_take *t)
+{
+	struct page *page = t->page;
+	bool dense = op && op->dense_recv && store->inventory;
+
+	if (store->maio) {
+		io_zcrx_maio_page_put(store->maio, page);
+		io_opaque_copy_uncharge(store, op, t);
+		t->page = NULL;
+		return;
+	}
+	if (dense && compound_order(page) &&
+	    op->nr_dense_folios < ARRAY_SIZE(op->dense_folios))
+		op->dense_folios[op->nr_dense_folios++] = page;
+	else if (dense && !compound_order(page) &&
+		 op->nr_dense_pages < ARRAY_SIZE(op->dense_pages))
+		op->dense_pages[op->nr_dense_pages++] = page;
+	else if (store->inventory)
+		io_opaque_unit_put(store, page);
+	else
+		put_page(page);
+	io_opaque_copy_uncharge(store, op, t);
+	t->page = NULL;
+}
+
+/*
+ * Give back a dense RECV_OBJECT's unused reservation and cached pages and
+ * folios, each to its own pool. Idempotent: at restore, and unconditionally
+ * at cleanup (cancellation, close, ring exit and store death all reach it),
+ * while the request still holds its store.
+ */
+static void io_opaque_dense_unreserve(struct io_opaque_req *op)
+{
+	struct io_opaque_store *store = op->store;
+
+	if (op->op != IORING_OPAQUE_RECV_OBJECT)
+		return;
+	while (op->nr_dense_pages) {
+		struct page *page = op->dense_pages[--op->nr_dense_pages];
+
+		if (store->inventory)
+			io_opaque_unit_put(store, page);
+		else
+			put_page(page);
+	}
+	while (op->nr_dense_folios)
+		io_opaque_unit_put(store, op->dense_folios[--op->nr_dense_folios]);
+	if (op->create_reserved) {
+		io_opaque_uncharge(store, op->create_reserved);
+		op->create_reserved = 0;
+	}
+}
+
+
+/* The only DENSE builder: private UNIT roots, indexed versions, no borrowed DMA. */
+static int io_opaque_dense_append(struct io_opaque_req *op, struct page *page, u32 pos, u32 len, bool stable)
+{
+	struct io_opaque_store *store = op->store;
+	struct io_opaque_extent *tail, *extent;
+
+	/* Failure consumes no page reference and creates no UNIT metadata. */
+	if (!io_opaque_dense_request(store, op) || !op->data ||
+	    !io_opaque_dense_page(store, page))
+		return -EOPNOTSUPP;
+	if (!len || pos > page_size(page) || len > page_size(page) - pos)
+		return -EIO;
+	tail = io_opaque_data_first(op->data);
+	if (!op->data->extent_indexed) {
+		if (op->data->owned || !store->chunk_pool)
+			return -EIO;
+		io_opaque_builder_index_init(store, op->data);
+	}
+	if (op->data->nr)
+		tail = io_opaque_chain_at(op->data, op->data->last);
+	if (tail && tail->backing->page == page &&
+	    tail->offset + tail->length == pos) {
+		if (tail->backing->ref != IO_OPAQUE_REF_UNIT ||
+		    tail->backing->area || !tail->backing->copied)
+			return -EIO;
+		tail->length += len;
+		tail->backing->block_private &= stable;
+		tail->backing->content_stable &= stable;
+		extent = tail;
+	} else {
+		extent = io_opaque_extent_new_owned(store, op->registration, page, pos, len,
+				op->progress, IO_OPAQUE_EXT_RESERVED);
+		if (IS_ERR(extent))
+			return PTR_ERR(extent);
+		extent->backing->ref = IO_OPAQUE_REF_UNIT;
+		extent->backing->copied = true;
+		extent->backing->block_private = stable;
+		extent->backing->content_stable = stable;
+		io_opaque_builder_index_append(store, op->data, extent);
+		op->data->charge += extent->backing->charge;
+		op->data->chunks++;
+	}
+	extent->backing->filled = pos + len;
+	op->progress += len;
+	op->data->length += len;
+	atomic64_add(len, &store->copied);
+	return len;
+}
+
+/* Copy one validated undecided extent, and detach only the copied prefix. */
+static int io_opaque_dense_claim(struct io_opaque_req *op, struct io_opaque_extent *x,
+				u64 end, struct io_opaque_registration *registration)
+{
+	struct io_opaque_store *store = op->store;
+	struct io_opaque_stream *stream = op->stream;
+	struct io_opaque_extent *tail = io_opaque_chain_at(op->data, op->data->last);
+	struct io_opaque_copy_take t = {};
+	struct page *page;
+	u32 pos = 0, len, done = 0;
+	bool stable = !x->backing->area &&
+		(x->backing->content_stable || x->backing->block_private);
+	int ret;
+
+	if (!io_opaque_dense_request(store, op))
+		return -EOPNOTSUPP;
+	if (x->start >= end || !x->length ||
+	    !x->backing->page || x->offset > page_size(x->backing->page) ||
+	    x->length > page_size(x->backing->page) - x->offset)
+		return -EIO;
+	if (tail && tail->backing->copied &&
+	    io_opaque_backing_room(tail->backing)) {
+		if (tail->backing->ref != IO_OPAQUE_REF_UNIT || tail->backing->area ||
+		    !io_opaque_dense_page(store, tail->backing->page))
+			return -EIO;
+		page = tail->backing->page;
+		pos = tail->backing->filled;
+	} else {
+		ret = io_opaque_copy_page(store, op, false, &t);
+		if (ret) {
+			stream->need_bytes = t.need;
+			return ret;
+		}
+		page = t.page;
+	}
+	len = min_t(u64, min_t(u64, x->length, end - x->start), page_size(page) - pos);
+	if (len < x->length) {
+		struct io_opaque_extent *right = io_opaque_split_checked(store, x,
+				x->start + len, op->boundary_reserved, registration, true);
+
+		op->boundary_reserved = NULL;
+		if (IS_ERR(right)) {
+			ret = PTR_ERR(right);
+			goto fail;
+		}
+		io_opaque_recv_split(stream, x, right);
+	}
+	while (done < len) {
+		u32 src = x->offset + done, dst = pos + done;
+		u32 n = min3(len - done, (u32)(PAGE_SIZE - offset_in_page(src)),
+			     (u32)(PAGE_SIZE - offset_in_page(dst)));
+		void *to = kmap_local_page(page + (dst >> PAGE_SHIFT));
+		void *from = kmap_local_page(x->backing->page + (src >> PAGE_SHIFT));
+		unsigned long left = copy_mc_to_kernel(to + offset_in_page(dst),
+						from + offset_in_page(src), n);
+
+		kunmap_local(from);
+		kunmap_local(to);
+		if (left) {
+			ret = -EFAULT;
+			goto fail;
+		}
+		done += n;
+	}
+	ret = io_opaque_dense_append(op, page, pos, len, stable);
+	if (ret < 0)
+		goto fail;
+	if (!io_opaque_stream_remove_checked(stream, x, io_opaque_stream_index(stream, x),
+					    x->start + x->length))
+		return -EIO;
+	stream->undecided -= len;
+	io_opaque_extent_free(store, x);
+	return len;
+fail:
+	if (t.page)
+		io_opaque_copy_page_put(store, op, &t);
+	return ret;
+}
+
 static int io_opaque_take_step(struct io_opaque_req *op,
 			       struct io_opaque_registration *registration, bool use_cursor)
 {
@@ -3569,6 +4206,21 @@ static int io_opaque_take_step(struct io_opaque_req *op,
 			/* The shortened left record stays in the stream. */
 			previous = walk.previous;
 			previous_end = off;
+		}
+		if (op->op == IORING_OPAQUE_RECV_OBJECT && op->dense_recv) {
+			int claimed = io_opaque_dense_claim(op, extent, end, registration);
+
+			if (claimed < 0)
+				return claimed;
+			if (!claimed)
+				return -EIO;
+			off += claimed;
+			walk.previous = previous;
+			walk.end = previous_end;
+			walk.index = previous == IO_OPAQUE_CHAIN_END ? stream->first :
+				io_opaque_stream_at(stream, previous)->next;
+			search = io_opaque_stream_at(stream, walk.index);
+			continue;
 		}
 		last = min(end, extent->start + extent->length);
 		if (last < extent->start + extent->length) {
@@ -3732,6 +4384,7 @@ static void io_opaque_restore(struct io_opaque_req *op)
 
 	lockdep_assert_held(&stream->lock);
 	io_opaque_boundary_put(op);
+	io_opaque_dense_unreserve(op);
 	if (!op->data || stream->closed)
 		return;
 	if (op->store->chunk_pool && !op->data->extent_indexed &&
@@ -3820,7 +4473,7 @@ static u64 io_opaque_dense_left(struct io_opaque_req *op)
 		list_last_entry_or_null(&op->data->extents, struct io_opaque_extent, list);
 	if (tail && tail->backing->copied &&
 	    tail->offset + tail->length == tail->backing->filled) {
-		u32 room = PAGE_SIZE - tail->backing->filled;
+		u32 room = page_size(tail->backing->page) - tail->backing->filled;
 
 		left -= min_t(u64, left, room);
 	}
@@ -3943,7 +4596,7 @@ static int io_opaque_defer_take(struct io_opaque_req *op)
 	left = op->length - (off - op->offset);
 	if (tail && tail->backing->copied &&
 	    tail->offset + tail->length == tail->backing->filled)
-		left -= min_t(u64, left, PAGE_SIZE - tail->backing->filled);
+		left -= min_t(u64, left, page_size(tail->backing->page) - tail->backing->filled);
 	left = ALIGN(left, PAGE_SIZE);
 	return io_opaque_keep_bytes(op->store, charge + left, chunks + left / PAGE_SIZE) >
 	       io_opaque_rx_limit(op->store) ? -ENOBUFS : 0;
@@ -3974,7 +4627,7 @@ static void io_opaque_stream_process(struct io_opaque_stream *stream,
 		after = rb_next(node);
 		if (op->op == IORING_OPAQUE_RECV_OBJECT &&
 		    op->offset + op->length > stream->next &&
-		    stream->collector &&
+		    !op->dense_recv && stream->collector &&
 		    stream->collector->phase == IO_OPAQUE_BUDGET_POLL &&
 		    !stream->closed && !stream->eof && !stream->error) {
 			ret = io_opaque_defer_take(op);
@@ -4003,6 +4656,7 @@ static void io_opaque_stream_process(struct io_opaque_stream *stream,
 			io_opaque_restore(op);
 		io_opaque_queue_ready(op, ret == 1 ? op->length : ret);
 	}
+	io_opaque_hold_update(stream);
 }
 
 /* Only the earliest undecided range is consulted on the capture hot path. */
@@ -4019,7 +4673,7 @@ static bool io_opaque_collect_demand(struct io_opaque_stream *stream)
 	struct io_opaque_req *op = io_opaque_next_decision(stream);
 
 	lockdep_assert_held(&stream->lock);
-	return !stream->undecided || !list_empty(&stream->reads) ||
+	return (!stream->hold && !stream->undecided) || !list_empty(&stream->reads) ||
 	       (stream->recv_arm && stream->recv_arm->offset >= stream->next) ||
 	       (op && op->offset > stream->next);
 }
@@ -4056,6 +4710,22 @@ static bool io_opaque_pp_page(const struct sk_buff *skb, struct page *page)
 {
 	return IS_ENABLED(CONFIG_PAGE_POOL) && skb->pp_recycle &&
 	       page_pool_page_is_pp(compound_head(page));
+}
+
+/* A copied snapshot is coherent only when the stack excludes external writers. */
+static bool io_opaque_capture_stable(struct sk_buff *skb, struct page *page)
+{
+	if (skb_zcopy(skb) || skb_has_shared_frag(skb))
+		return false;
+	if (PageSlab(compound_head(page)))
+		return true;
+	/* Plain non-slab pages have no trustworthy origin after pool detachment. */
+	if (!page_pool_page_is_pp(compound_head(page)) || !io_opaque_pp_page(skb, page))
+		return false;
+	if (static_branch_unlikely(&page_pool_mem_providers) &&
+	    io_zcrx_maio_pool_area_page(page))
+		return false;
+	return !folio_test_anon(page_folio(page)) && !page_mapping(page);
 }
 
 /*
@@ -4343,28 +5013,6 @@ static struct page *io_opaque_capture_alloc_page(void)
 	return alloc_page(GFP_KERNEL_ACCOUNT);
 }
 
-static struct page *io_opaque_copy_page(struct io_opaque_store *store)
-{
-	u64 off;
-
-	if (store->maio)
-		return io_zcrx_maio_copy_page(store->maio, &off);
-	if (store->inventory)
-		return io_opaque_inventory_take(store);
-	return io_opaque_capture_alloc_page();
-}
-
-static void io_opaque_copy_page_put(struct io_opaque_store *store,
-				    struct page *page)
-{
-	if (store->maio)
-		io_zcrx_maio_page_put(store->maio, page);
-	else if (store->inventory)
-		io_opaque_unit_put(store, page);
-	else
-		put_page(page);
-}
-
 /*
  * What a stream needs below the capture limit to take a page of @bytes: the page and, if the
  * stream has no block to take a chunk from, the block, which is charged with it. A collector
@@ -4403,6 +5051,8 @@ static int io_opaque_append(struct io_opaque_stream *stream, struct page *page,
 			    const struct io_opaque_src *src)
 {
 	bool copied = hold == IO_OPAQUE_HOLD_COPY;
+	bool stable = src && !stream->store->maio &&
+		io_opaque_capture_stable(src->skb, page);
 	enum io_opaque_ref kind = io_opaque_hold_ref(stream->store, hold);
 	bool defer = src && stream->in_call;
 	struct io_opaque_req *op = io_opaque_capture_keep(stream);
@@ -4435,7 +5085,8 @@ static int io_opaque_append(struct io_opaque_stream *stream, struct page *page,
 	 * Bytes of a page that a backing holds join it, if what the backing holds
 	 * is what this capture would hold: units of another kind do not add up.
 	 */
-	if (tail && (tail->backing->page != page || io_opaque_backing_kind(tail->backing) != kind))
+	if (tail && (tail->backing->page != page || io_opaque_backing_kind(tail->backing) != kind ||
+		     (src && tail->backing->content_stable != stable)))
 		tail = NULL;
 	if (tail) {
 		if (tail->start + tail->length == start &&
@@ -4477,7 +5128,7 @@ static int io_opaque_append(struct io_opaque_stream *stream, struct page *page,
 		extent->embedded = true;
 		extent->secondary = true;
 		atomic_long_inc(&stream->store->extents);
-		refcount_inc(&extent->backing->refs);
+		io_opaque_backing_get(extent->backing);
 		new_chunk = true;
 	} else {
 		u64 left = op ? ALIGN(op->length - op->progress - length, PAGE_SIZE) : 0;
@@ -4498,6 +5149,7 @@ static int io_opaque_append(struct io_opaque_stream *stream, struct page *page,
 		if (IS_ERR(extent))
 			return PTR_ERR(extent);
 		extent->backing->copied = copied;
+		extent->backing->content_stable = stable;
 		/* A bound store copies every byte outside the area into it. */
 		extent->backing->area = hold == IO_OPAQUE_HOLD_AREA ||
 					hold == IO_OPAQUE_HOLD_POOL || (copied && bound);
@@ -4553,21 +5205,25 @@ static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buf
 				  u32 offset, u32 len, bool shared, u32 base)
 {
 	u32 consumed = 0, head = skb_headlen(skb), start = head;
+	struct io_opaque_req *keep = io_opaque_capture_keep(stream);
+	bool dense = keep && keep->dense_recv;
 	bool copy_frags;
 	struct sk_buff *child;
 	struct io_opaque_src src = { .skb = skb };
 	u64 retain_limit = io_opaque_rx_limit(stream->store);
 	enum io_opaque_hold hold;
 	u32 chunk;
-	int i, ret = -EFAULT;
+	int i = 0, ret = -EFAULT;
 
+	if (dense && !io_opaque_dense_request(stream->store, keep))
+		return -EOPNOTSUPP;
 	shared |= skb_shared(skb);
-	copy_frags = shared || skb_cloned(skb) || skb_has_shared_frag(skb);
+	copy_frags = dense || shared || skb_cloned(skb) || skb_has_shared_frag(skb);
 	if (!skb_frags_readable(skb))
 		return -EIO;
 	if (offset < head) {
 		chunk = min(head - offset, len);
-		if (!shared && !skb_head_is_locked(skb)) {
+		if (!dense && !shared && !skb_head_is_locked(skb)) {
 			void *data = skb->data + offset;
 			struct page *page = virt_to_page(data);
 
@@ -4620,45 +5276,50 @@ static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buf
 copy:
 	{
 		struct io_opaque_extent *tail = io_opaque_capture_tail(stream);
-		struct page *page;
+		struct io_opaque_copy_take t = {};
+		struct page *page, *source;
 		u32 pos = 0;
-		bool allocated = true;
-		void *mapped;
+		bool stable;
 
-		if (tail && tail->backing->copied && tail->backing->filled < PAGE_SIZE &&
+		/* Head or current frag: skb retains its reference throughout the copy. */
+		source = offset < head ? virt_to_page(skb->data + offset) : skb_frag_page(&skb_shinfo(skb)->frags[i]);
+		stable = !stream->store->maio && io_opaque_capture_stable(skb, source);
+		if (tail && tail->backing->copied &&
+		    (dense || tail->backing->block_private == stable) &&
+		    io_opaque_backing_room(tail->backing) &&
 		    tail->offset + tail->length == tail->backing->filled) {
+			if (dense && (tail->backing->ref != IO_OPAQUE_REF_UNIT ||
+			    tail->backing->area || !io_opaque_dense_page(stream->store,
+								 tail->backing->page)))
+				return -EIO;
 			page = tail->backing->page;
 			pos = tail->backing->filled;
-			allocated = false;
 		} else {
-			stream->need_bytes = io_opaque_need(stream, PAGE_SIZE);
-			/* The page and the block of its chunk, before the page is copied. */
-			if (!io_opaque_room(stream->store, stream->need_bytes, true) ||
-			    !io_opaque_charge(stream->store, PAGE_SIZE, true))
-				return -ENOBUFS;
-			/*
-			 * An empty area fails like a failed allocation. The
-			 * collector then waits IO_OPAQUE_ALLOC_RETRY_MS and
-			 * retries, and the stream and its captured prefix stay
-			 * as they are.
-			 */
-			page = io_opaque_copy_page(stream->store);
-			if (!page) {
-				io_opaque_uncharge(stream->store, PAGE_SIZE);
-				return -ENOMEM;
+			ret = io_opaque_copy_page(stream->store, dense ? keep : NULL, true, &t);
+			stream->need_bytes = io_opaque_need(stream, t.need);
+			if (ret)
+				return ret;
+			page = t.page;
+		}
+		chunk = min_t(u32, chunk, page_size(page) - pos);
+		ret = io_opaque_copy_to_backing(page, pos, skb, offset, chunk);
+		if (!ret) {
+			if (dense) {
+				ret = io_opaque_dense_append(keep, page, pos, chunk, stable);
+			} else {
+				ret = io_opaque_append(stream, page, pos, chunk, IO_OPAQUE_HOLD_COPY, NULL);
+				if (ret > 0 && t.page) {
+					struct io_opaque_backing *root = io_opaque_capture_tail(stream)->backing;
+
+					root->block_private = stable;
+					root->content_stable = stable;
+				}
 			}
 		}
-		chunk = min_t(u32, chunk, PAGE_SIZE - pos);
-		mapped = kmap_local_page(page);
-		ret = skb_copy_bits(skb, offset, mapped + pos, chunk);
-		kunmap_local(mapped);
-		if (!ret)
-			ret = io_opaque_append(stream, page, pos, chunk, IO_OPAQUE_HOLD_COPY, NULL);
-		if (ret < 0 && allocated) {
-			io_opaque_copy_page_put(stream->store, page);
-			io_opaque_uncharge(stream->store, PAGE_SIZE);
-		}
+		if (ret < 0 && t.page)
+			io_opaque_copy_page_put(stream->store, dense ? keep : NULL, &t);
 	}
+
 head_done:
 	if (ret > 0)
 		consumed += ret;
@@ -4714,6 +5375,8 @@ static int io_opaque_actor(read_descriptor_t *desc, struct sk_buff *skb,
 		struct io_opaque_req *arm = stream->recv_arm;
 		u32 chunk = length;
 
+		if (stream->hold)
+			stream->hold_undecided = !io_opaque_collect_demand(stream);
 		if (arm && stream->next >= arm->offset) {
 			/* Only the arm's task work may commit its units to its ring. */
 			if (!stream->recv_driving || !desc->count ||
@@ -4822,7 +5485,7 @@ int io_opaque_recv_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	if (READ_ONCE(sqe->addr) || READ_ONCE(sqe->off) || READ_ONCE(sqe->addr3) ||
 	    READ_ONCE(sqe->len) || READ_ONCE(sqe->msg_flags) ||
 	    READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
-	    (flags & ~IORING_RECVSEND_POLL_FIRST) ||
+	    (flags & ~(IORING_RECVSEND_POLL_FIRST | IORING_OPAQUE_COLLECT_F_HOLD)) ||
 	    (req->flags & (REQ_F_CQE_SKIP | REQ_F_FORCE_ASYNC)))
 		return -EINVAL;
 	op = io_opaque_req_alloc(req, store, id, U16_MAX - 1);
@@ -4879,8 +5542,10 @@ static int io_opaque_attach(struct io_opaque_req *op)
 	INIT_LIST_HEAD(&stream->extents);
 	INIT_LIST_HEAD(&stream->reads);
 	stream->decisions = RB_ROOT_CACHED;
+	stream->first = stream->last = IO_OPAQUE_CHAIN_END;
 	stream->store = store;
 	stream->file = get_file(op->req->file);
+	stream->hold = op->collect_flags & IORING_OPAQUE_COLLECT_F_HOLD;
 	stream->owner.actor = io_opaque_actor;
 	stream->owner.data = stream;
 	stream->owner.data_ready = io_opaque_data_ready;
@@ -5045,6 +5710,9 @@ static int io_opaque_collect_read(struct io_opaque_stream *stream,
 		if (sock->sk->sk_shutdown & RCV_SHUTDOWN)
 			stream->eof = true;
 	}
+	if (stream->hold)
+		WRITE_ONCE(stream->fin_held,
+			(sock->sk->sk_shutdown & RCV_SHUTDOWN) && !stream->eof);
 	release_sock(sock->sk);
 	if (ret < 0 && ret != -ENOBUFS && ret != -ENOMEM)
 		stream->error = ret;
@@ -5141,6 +5809,7 @@ static void io_opaque_recv_stream_work(struct io_tw_req tw_req, io_tw_token_t tw
 			if (!wq_list_empty(&req->ctx->submit_state.compl_reqs))
 				stream->posts_flushing++;
 #endif
+			io_opaque_hold_update(stream);
 			mutex_unlock(&stream->lock);
 			lockdep_assert_not_held(&stream->lock);
 			ret = io_opaque_recv_stream_post(req, ret, IORING_CQE_F_MORE) ?
@@ -5165,12 +5834,14 @@ static void io_opaque_recv_stream_work(struct io_tw_req tw_req, io_tw_token_t tw
 		if (!op->progress) {
 			scoped_guard(spinlock, &op->store->wait_lock)
 				op->phase = IO_OPAQUE_RANGE_WAIT;
+			io_opaque_hold_update(stream);
 			mutex_unlock(&stream->lock);
 			return;
 		}
 	}
 	stream->multishot_yields++;
 	io_req_task_work_add(req);
+	io_opaque_hold_update(stream);
 	mutex_unlock(&stream->lock);
 	return;
 complete:
@@ -5178,6 +5849,7 @@ complete:
 		stream->recv_arm = NULL;
 	op->phase = IO_OPAQUE_IDLE;
 	list_del_init(&op->cancel);
+	io_opaque_hold_update(stream);
 	mutex_unlock(&stream->lock);
 	if (ret < 0)
 		req_set_fail(req);
@@ -5197,11 +5869,6 @@ int io_opaque_recv(struct io_kiocb *req, unsigned int issue_flags)
 	bool blocked, parked = false, reset_park = false;
 	int ret;
 	io_ring_submit_lock(req->ctx, issue_flags);
-	if (!(req->flags & REQ_F_POLLED) &&
-	    (op->collect_flags & IORING_RECVSEND_POLL_FIRST)) {
-		ret = -EAGAIN;
-		goto out;
-	}
 	if (!op->stream && (issue_flags & IO_URING_F_UNLOCKED)) {
 		io_req_task_queue(req);
 		ret = IOU_ISSUE_SKIP_COMPLETE;
@@ -5211,6 +5878,11 @@ int io_opaque_recv(struct io_kiocb *req, unsigned int issue_flags)
 		ret = io_opaque_attach(op);
 		if (ret)
 			goto out;
+	}
+	if (!(req->flags & REQ_F_POLLED) &&
+	    (op->collect_flags & IORING_RECVSEND_POLL_FIRST)) {
+		ret = -EAGAIN;
+		goto out;
 	}
 	stream = op->stream;
 	mutex_lock(&stream->lock);
@@ -5356,13 +6028,13 @@ static int io_opaque_copy(struct io_opaque_data *data, u64 off, u32 length,
 	return done == end ? length : -ENODATA;
 }
 
-static int io_opaque_publish(struct io_opaque_req *op, u64 *object_flags)
+int io_opaque_publish_locked(struct io_opaque_req *op, u64 *object_flags)
 {
 	struct io_opaque_store *store = op->store;
 	struct io_opaque_slot *slot;
 	struct io_opaque_data *data = op->data;
 
-	guard(spinlock)(&store->tables);
+	lockdep_assert_held(&store->tables);
 	slot = io_opaque_slot_at(store, op->slot);
 	if (store->dead || READ_ONCE(op->canceled))
 		return -ECANCELED;
@@ -5390,6 +6062,80 @@ static int io_opaque_publish(struct io_opaque_req *op, u64 *object_flags)
 	return op->length;
 }
 
+static int io_opaque_publish(struct io_opaque_req *op, u64 *object_flags)
+{
+	guard(spinlock)(&op->store->tables);
+	return io_opaque_publish_locked(op, object_flags);
+}
+
+/* Roll back a private builder. No allocation, sleep or version put under tables. */
+void io_opaque_slot_unreserve(struct io_opaque_req *op)
+{
+	struct io_opaque_store *store = op->store;
+	struct io_opaque_slot *slot;
+
+	if (!op->slot_reserved)
+		return;
+	guard(spinlock)(&store->tables);
+	slot = io_opaque_slot_at(store, op->slot);
+	if (slot && slot->reserved &&
+	    slot->generation == op->handle >> IO_OPAQUE_INDEX_BITS) {
+		slot->reserved = false;
+		io_opaque_release_slot(store->objects, op->slot, slot->generation);
+	}
+	op->slot_reserved = false;
+}
+
+/* Pinning metadata is not proof that an external mapping cannot write bytes. */
+int io_opaque_block_source_check(const struct io_opaque_data *data)
+{
+	struct io_opaque_extent *extent;
+
+	if (!data->extent_indexed || io_opaque_chain_validate(data))
+		return -EIO;
+	for (extent = io_opaque_data_first(data); extent;
+	     extent = io_opaque_data_next(data, extent)) {
+		struct io_opaque_backing *root = extent->backing;
+
+		if (!root->block_private || root->area || root->ref != IO_OPAQUE_REF_UNIT)
+			return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
+/* Stable input permits an atomic private copy; a metadata pin alone does not. */
+bool io_opaque_content_stable(const struct io_opaque_data *data)
+{
+	struct io_opaque_extent *extent;
+
+	if (!data->extent_indexed || io_opaque_chain_validate(data))
+		return false;
+	for (extent = io_opaque_data_first(data); extent;
+	     extent = io_opaque_data_next(data, extent)) {
+		struct io_opaque_backing *root = extent->backing;
+
+		if (root->area || (!root->block_private && !root->content_stable))
+			return false;
+	}
+	return true;
+}
+
+/* Success consumes the still-matching generation; a prior FREE is a no-op. */
+bool io_opaque_block_consume(struct io_opaque_req *op)
+{
+	struct io_opaque_store *store = op->store;
+	struct io_opaque_data *data = NULL;
+	struct io_opaque_slot *slot;
+
+	scoped_guard(spinlock, &store->tables) {
+		slot = io_opaque_lookup(store, op->handle);
+		if (slot)
+			data = io_opaque_detach(store, slot);
+	}
+	io_opaque_data_put(store, data);
+	return data != NULL;
+}
+
 /*
  * The version that a take assembled becomes an object, and needs its vector. It is the last
  * of what the take costs, and it is charged without the limit: it does not fail for lack of room.
@@ -5400,6 +6146,27 @@ static int io_opaque_assemble(struct io_opaque_req *op)
 		return -ENODATA;
 	return io_opaque_vector(op->store, op->data, true, NULL);
 }
+
+static bool io_opaque_dense_layout(struct io_opaque_data *data)
+{
+	struct io_opaque_extent *x;
+	u64 at = 0;
+
+	if (!data->extent_indexed || io_opaque_chain_validate(data))
+		return false;
+
+	for (x = io_opaque_data_first(data); x; x = io_opaque_data_next(data, x)) {
+		u64 size = page_size(x->backing->page);
+
+		if (x->start != at || x->offset || !x->backing->copied ||
+		    !x->length || x->length > size ||
+		    (x->length != size && at + x->length != data->length))
+			return false;
+		at += x->length;
+	}
+	return at == data->length;
+}
+
 
 static void io_opaque_ready(struct io_tw_req tw_req, io_tw_token_t tw)
 {
@@ -5419,6 +6186,12 @@ static void io_opaque_ready(struct io_tw_req tw_req, io_tw_token_t tw)
 		ret = io_opaque_copy(op->data, 0, op->data->length, op->addr);
 	if (ret >= 0 && op->op == IORING_OPAQUE_RECV_OBJECT) {
 		ret = io_opaque_assemble(op);
+		if (!ret && op->dense_recv) {
+			if (!io_opaque_dense_layout(op->data))
+				ret = -EIO;
+			else
+				op->data->dense = true;
+		}
 		if (!ret)
 			ret = io_opaque_publish(op, &object_flags);
 	}
@@ -5499,6 +6272,7 @@ static int io_opaque_recv_stream_import(struct io_opaque_req *op)
 int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 {
 	u32 id = READ_ONCE(sqe->opaque_store_id);
+	u32 rw_flags = READ_ONCE(sqe->rw_flags);
 	struct io_opaque_store *store = io_opaque_get_store(req, id);
 	struct io_opaque_req *op;
 	u64 end;
@@ -5508,7 +6282,9 @@ int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 		return -ENXIO;
 	if (store->rx)
 		return io_opaque_rx_prep(req, sqe, store);
-	if (READ_ONCE(sqe->fd) != -1 || READ_ONCE(sqe->rw_flags) ||
+	if (READ_ONCE(sqe->fd) != -1 || (rw_flags &&
+	     (cmd != IORING_OPAQUE_RECV_OBJECT ||
+	      rw_flags & ~IORING_OPAQUE_RECV_F_DENSE)) ||
 	    READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
 	    (cmd > IORING_OPAQUE_OBJECT_EXTENTS &&
 	     cmd != IORING_OPAQUE_DISCARD_MULTISHOT) ||
@@ -5523,10 +6299,13 @@ int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	    (cmd == IORING_OPAQUE_STREAM_STAT &&
 	     READ_ONCE(sqe->len) != sizeof(struct io_uring_opaque_stream_stat)))
 		return -EINVAL;
+	if (rw_flags && (store->maio || !store->fixed_tables))
+		return -EOPNOTSUPP;
 	op = io_opaque_req_alloc(req, store, id, cmd);
 	if (IS_ERR(op))
 		return PTR_ERR(op);
 	op->op = cmd;
+	op->dense_recv = rw_flags & IORING_OPAQUE_RECV_F_DENSE;
 	if (cmd <= IORING_OPAQUE_DISCARD || cmd == IORING_OPAQUE_AVAILABLE ||
 	    cmd == IORING_OPAQUE_FREE ||
 	    cmd == IORING_OPAQUE_DISCARD_MULTISHOT) {
@@ -5676,6 +6455,7 @@ static int io_opaque_range_start(struct io_opaque_req *op)
 			return ret;
 	}
 	io_opaque_wait(op, IO_OPAQUE_RANGE_WAIT);
+	io_opaque_hold_update(stream);
 	io_opaque_stream_process(stream, op->registration);
 	/* A decision, or an INSPECT still waiting for bytes, may let collection continue. */
 	if ((op->op != IORING_OPAQUE_INSPECT && op->op != IORING_OPAQUE_AVAILABLE) ||
@@ -5722,6 +6502,7 @@ static int io_opaque_recv_stream_admit(struct io_opaque_req *op)
 		return -ENODATA;
 	op->recv_extent = first;
 	stream->recv_arm = op;
+	io_opaque_hold_update(stream);
 	return 0;
 }
 
@@ -5821,6 +6602,8 @@ static int io_opaque_stat(struct io_opaque_req *op)
 		.memory_mode = io_opaque_memory_mode(store),
 	};
 
+	if (op->length != sizeof(stat))
+		return -EINVAL;
 	/* Framing in the reply reserve is charged outside bytes. */
 	stat.backing_bytes += atomic64_read(&store->reserve_framing);
 	spin_lock(&store->tables);
@@ -5862,6 +6645,7 @@ static int io_opaque_create_build(struct io_opaque_req *op)
 		op->create_reserved -= page_size(page);
 		extent->backing->copied = true;
 		extent->backing->ref = IO_OPAQUE_REF_UNIT;
+		extent->backing->block_private = true;
 		if (op->data->extent_indexed)
 			io_opaque_builder_index_append(store, op->data, extent);
 		else {
@@ -6078,6 +6862,8 @@ static bool io_opaque_cancel_req(struct io_opaque_req *op)
 
 	if (op->store->rx)
 		return io_opaque_rx_cancel(op);
+	if (io_opaque_block_admitted(op->req))
+		return false;
 	if (op->stream)
 		mutex_lock(&op->stream->lock);
 	spin_lock(&op->store->wait_lock);
@@ -6085,8 +6871,10 @@ static bool io_opaque_cancel_req(struct io_opaque_req *op)
 	if (op->canceled || phase == IO_OPAQUE_IDLE ||
 	    (op->op == IORING_OPAQUE_COMPACT && op->copy_committed)) {
 		spin_unlock(&op->store->wait_lock);
-		if (op->stream)
+		if (op->stream) {
+			io_opaque_hold_update(op->stream);
 			mutex_unlock(&op->stream->lock);
+		}
 		return false;
 	}
 	WRITE_ONCE(op->canceled, true);
@@ -6110,6 +6898,7 @@ static bool io_opaque_cancel_req(struct io_opaque_req *op)
 			op->stream->recv_arm = NULL;
 		if (op->op == IORING_OPAQUE_RECV_OBJECT)
 			io_opaque_restore(op);
+		io_opaque_hold_update(op->stream);
 		mutex_unlock(&op->stream->lock);
 	}
 	if (queue)
@@ -6125,7 +6914,13 @@ int io_opaque_cancel(struct io_ring_ctx *ctx, struct io_cancel_data *cd,
 
 	io_ring_submit_lock(ctx, issue_flags);
 	list_for_each_entry(op, &ctx->opaque_waits, cancel) {
-		if (!io_cancel_req_match(op->req, cd) || !io_opaque_cancel_req(op))
+		if (!io_cancel_req_match(op->req, cd))
+			continue;
+		if (io_opaque_block_admitted(op->req)) {
+			io_ring_submit_unlock(ctx, issue_flags);
+			return -EALREADY;
+		}
+		if (!io_opaque_cancel_req(op))
 			continue;
 		nr++;
 		break;
@@ -6147,7 +6942,7 @@ bool io_opaque_cancel_all(struct io_ring_ctx *ctx, struct io_uring_task *tctx,
 	return found;
 }
 
-static void io_opaque_create_release(struct io_opaque_req *op)
+void io_opaque_create_release(struct io_opaque_req *op)
 {
 	io_opaque_data_put(op->store, op->data);
 	op->data = NULL;
@@ -6178,6 +6973,8 @@ void io_opaque_cleanup(struct io_kiocb *req)
 	if (op->op == IORING_OPAQUE_FREE)
 		goto free_req;
 	store = op->store;
+	io_opaque_block_cleanup(op);
+	io_opaque_dense_unreserve(op);
 	io_opaque_boundary_put(op);
 	list_del_init(&op->cancel);
 	/*
@@ -6206,6 +7003,7 @@ void io_opaque_cleanup(struct io_kiocb *req)
 			op->stream->capture_registration = NULL;
 			close = !op->stream->eof && !op->stream->closed && !op->stream->error;
 		}
+		io_opaque_hold_update(op->stream);
 		mutex_unlock(&op->stream->lock);
 		if (close)
 			io_opaque_stream_close(op->stream);
@@ -6221,7 +7019,7 @@ void io_opaque_cleanup(struct io_kiocb *req)
 	}
 	if (unlikely(op->vec))
 		io_opaque_vec_cleanup(op);
-	if (op->op == IORING_OPAQUE_CREATE)
+	if (op->op == IORING_OPAQUE_CREATE || req->opcode == IORING_OP_OPAQUE_BLOCK_READ)
 		io_opaque_create_release(op);
 	else if (op->data)
 		io_opaque_data_put(store, op->data);

@@ -57,7 +57,13 @@ struct io_uring_opaque_block_control {
  * CREATE uses flags=0 and a complete config/config_size; no implicit default.
  * config_size must be sizeof(config)..PAGE_SIZE. Larger inputs require a zero
  * tail. All reserved fields and unsupported capacity inputs must be zero.
- * Unknown flags are invalid. Nonzero dense controls are not supported yet.
+ * Unknown flags are invalid. dense_order and dense_bytes must both be zero
+ * (order-0 inventory only) or both nonzero. The latter reserves dense_bytes
+ * of the inventory for folios of PAGE_SIZE << dense_order; dense_bytes must
+ * be aligned to that size, at most 64 KiB per folio. The remaining order-0
+ * inventory must cover max(16, ceil(max_object_size/PAGE_SIZE) + 1) pages.
+ * Nonzero controls are unsupported with CFG_MAIO. Setup may still fail for
+ * allocation/memlock limits; all physical inventory and cache stock is charged.
  */
 struct io_uring_opaque_config {
 	__u64 hard_limit;
@@ -110,6 +116,15 @@ struct io_uring_opaque_config {
  * id, and with -EOPNOTSUPP if the kernel has no zero-copy receive.
  */
 #define IORING_OPAQUE_CFG_MAIO		(1U << 0)
+
+/* OBJ RECV_OBJECT rw_flags: packed copy; bound MAIO stores refuse it.
+ * Copying authorized input is not proof of a coherent externally mutable
+ * source snapshot. BIO WRITE additionally requires proof for every root;
+ * packing alone never confers that proof, including with mixed input.
+ */
+#define IORING_OPAQUE_RECV_F_DENSE (1U << 0)
+/* COLLECT ioprio: only requested bytes are collected; held FIN waits for payload. */
+#define IORING_OPAQUE_COLLECT_F_HOLD (1U << 15)
 
 /* IORING_OP_OPAQUE_OBJ: sqe->ioprio selects the operation. */
 enum io_uring_opaque_op {
