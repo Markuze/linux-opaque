@@ -1976,6 +1976,15 @@ void net_zcopy_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 	case UBUF_TYPE_IO_URING:
 		io_tx_ubuf_complete(skb, uarg, zerocopy_success);
 		break;
+#ifdef CONFIG_IO_URING_OPAQUE_OBJ
+	case UBUF_TYPE_IO_OPAQUE:
+		io_opaque_ubuf_complete(skb, uarg, zerocopy_success);
+		break;
+	case UBUF_TYPE_IO_OPAQUE_MSG:
+		/* A send's stack template must never become an skb's ubuf. */
+		WARN_ON_ONCE(1);
+		break;
+#endif
 	case UBUF_TYPE_TPACKET:
 		static_call(ubuf_complete_tpacket)(skb, uarg, zerocopy_success);
 		break;
@@ -2000,11 +2009,21 @@ int skb_zerocopy_iter_stream(struct sock *sk, struct sk_buff *skb,
 	unsigned int orig_truesize = skb->truesize;
 	int err, orig_len = skb->len;
 
-	if (uarg->type == UBUF_TYPE_IO_URING) {
+	switch (uarg->type) {
+	case UBUF_TYPE_IO_URING:
 		err = io_link_skb(skb, uarg);
 		if (err)
 			return err;
-	} else {
+		break;
+#ifdef CONFIG_IO_URING_OPAQUE_OBJ
+	case UBUF_TYPE_IO_OPAQUE:
+	case UBUF_TYPE_IO_OPAQUE_MSG:
+		err = io_opaque_link_skb(skb, uarg);
+		if (err)
+			return err;
+		break;
+#endif
+	default: {
 		struct ubuf_info *orig_uarg = skb_zcopy(skb);
 
 		/* An skb can only point to one uarg. This edge case happens
@@ -2013,6 +2032,7 @@ int skb_zerocopy_iter_stream(struct sock *sk, struct sk_buff *skb,
 		 */
 		if (orig_uarg && uarg != orig_uarg)
 			return -EEXIST;
+	}
 	}
 
 	err = __zerocopy_sg_from_iter(msg, sk, skb, &msg->msg_iter, len,

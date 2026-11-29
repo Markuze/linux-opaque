@@ -204,7 +204,8 @@ static void udp_test_modes(struct kunit *test)
 	s = udp_test_init(test, 1);
 	KUNIT_ASSERT_EQ(test, sock_create_kern(&init_net, AF_INET, SOCK_DGRAM,
 					    IPPROTO_UDP, &s->sock), 0);
-	KUNIT_ASSERT_EQ(test, kernel_bind(s->sock, (struct sockaddr *)&addr, sizeof(addr)), 0);
+	KUNIT_ASSERT_EQ(test, kernel_bind(s->sock, (struct sockaddr_unsized *)&addr,
+					  sizeof(addr)), 0);
 	KUNIT_ASSERT_EQ(test, kernel_getsockname(s->sock, (struct sockaddr *)&addr),
 			(int)sizeof(addr));
 	KUNIT_EXPECT_EQ(test, udp_test_recv(s, 0), -EAGAIN);

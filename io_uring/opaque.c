@@ -5,11 +5,13 @@
 #include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/highmem.h>
+#include <linux/io_uring/net.h>
 #include <linux/jump_label.h>
 #include <linux/kasan.h>
 #include <linux/memcontrol.h>
 #include <linux/moduleparam.h>
 #include <linux/overflow.h>
+#include <linux/pagemap.h>
 #include <linux/rbtree.h>
 #include <linux/sched/mm.h>
 #include <linux/security.h>
@@ -486,6 +488,7 @@ static void io_opaque_retry_work(struct work_struct *work)
 static void io_opaque_wake_stream(struct io_opaque_stream *stream)
 {
 	struct io_opaque_req *op = stream->collector;
+	struct socket *sock = sock_from_file(stream->file);
 	bool coalesce;
 
 	lockdep_assert_held(&stream->lock);
@@ -4727,7 +4730,7 @@ static bool io_opaque_capture_stable(struct sk_buff *skb, struct page *page)
 	if (static_branch_unlikely(&page_pool_mem_providers) &&
 	    io_zcrx_maio_pool_area_page(page))
 		return false;
-	return !folio_test_anon(page_folio(page)) && !page_mapping(page);
+	return !folio_test_anon(page_folio(page)) && !folio_mapping(page_folio(page));
 }
 
 /*
@@ -4976,7 +4979,7 @@ static void io_opaque_settle_skb(struct io_opaque_stream *stream, struct io_opaq
 		for (; i < n && entry[i].src.frag <= (int)f; i++)
 			moved |= entry[i].src.frag == (int)f && entry[i].moved;
 		if (!moved)
-			__skb_frag_unref(&shinfo->frags[f], skb->pp_recycle);
+			skb_netmem_unref(skb_frag_netmem(&shinfo->frags[f]), skb->pp_recycle);
 	}
 	shinfo->nr_frags = cut;
 }
@@ -6778,13 +6781,13 @@ done:
 static int io_opaque_datagram_build(struct sk_buff *skb, void *arg)
 {
 	struct io_opaque_req *op = arg;
-	struct socket *sock = sock_from_file(op->stream->file);
+	struct socket *sock __maybe_unused = sock_from_file(op->stream->file);
 	struct sockaddr_in peer = {
 		.sin_family = AF_INET,
 		.sin_addr.s_addr = ip_hdr(skb)->saddr,
 		.sin_port = udp_hdr(skb)->source,
 	};
-	u32 peer_len = sizeof(peer);
+	int peer_len __maybe_unused = sizeof(peer);
 	struct io_uring_opaque_datagram meta = {
 		.size = sizeof(meta),
 		.peer_addr = ip_hdr(skb)->saddr,
@@ -6799,7 +6802,7 @@ static int io_opaque_datagram_build(struct sk_buff *skb, void *arg)
 	if (ret)
 		return ret;
 	/* Socket lock is held, as for the mapped receive's address hook. */
-	BPF_CGROUP_RUN_SA_PROG(sock->sk, (struct sockaddr *)&peer,
+	BPF_CGROUP_RUN_SA_PROG(sock->sk, (struct sockaddr_unsized *)&peer,
 			       &peer_len, CGROUP_UDP4_RECVMSG);
 	meta.peer_addr = peer.sin_addr.s_addr;
 	meta.peer_port = peer.sin_port;
@@ -8695,9 +8698,6 @@ static void io_opaque_tx_put(struct io_opaque_req *op)
 
 static struct kmem_cache *io_opaque_ubuf_cache __ro_after_init;
 
-static const struct ubuf_info_ops io_opaque_ubuf_ops;
-static const struct ubuf_info_ops io_opaque_msg_ubuf_ops;
-
 static u8 io_opaque_ubuf_flags(void)
 {
 	return IO_OPAQUE_UBUF_FLAGS;
@@ -9022,7 +9022,7 @@ static void io_opaque_ubuf_pool_close(struct io_opaque_ubuf_pool *pool)
 }
 
 /* The pages go back, whichever context frees the last skb that shares the ubuf. */
-static void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool success)
+void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool success)
 {
 	struct io_opaque_ubuf *u = container_of(uarg, struct io_opaque_ubuf, uarg);
 	unsigned int i;
@@ -9092,7 +9092,7 @@ static struct io_opaque_ubuf *io_opaque_ubuf_legacy_alloc(void)
 	return kmem_cache_alloc(io_opaque_ubuf_cache, GFP_KERNEL);
 }
 
-static int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
+int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 {
 	struct io_opaque_ubuf_pool *pool = NULL;
 	struct ubuf_info *cur = skb_zcopy(skb);
@@ -9100,7 +9100,7 @@ static int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 	u8 flags = 0;
 
 	/* TCP passes the msg_ubuf of the send; a caller that is not a send passes none. */
-	if (uarg && uarg->ops == &io_opaque_msg_ubuf_ops) {
+	if (uarg && uarg->type == UBUF_TYPE_IO_OPAQUE_MSG) {
 		const struct io_opaque_msg_ubuf *mub =
 			container_of(uarg, struct io_opaque_msg_ubuf, uarg);
 
@@ -9108,7 +9108,7 @@ static int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 		flags = uarg->flags;
 	}
 	if (cur) {
-		if (cur->ops != &io_opaque_ubuf_ops ||
+		if (cur->type != UBUF_TYPE_IO_OPAQUE ||
 		    ((cur->flags ^ flags) & SKBFL_SHARED_FRAG) ||
 		    skb_shinfo(skb)->nr_frags >= READ_ONCE(net_hotdata.sysctl_max_skb_frags))
 			return -EEXIST;
@@ -9131,7 +9131,7 @@ static int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 			refcount_inc(&pool->refs);
 		u->pool = pool;
 	}
-	u->uarg.ops = &io_opaque_ubuf_ops;
+	u->uarg.type = UBUF_TYPE_IO_OPAQUE;
 	u->uarg.flags = io_opaque_ubuf_flags() | flags;
 	refcount_set(&u->uarg.refcnt, 1);
 	u->nr = 0;
@@ -9140,30 +9140,15 @@ static int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 	return 0;
 }
 
-static const struct ubuf_info_ops io_opaque_ubuf_ops = {
-	.complete	= io_opaque_ubuf_complete,
-	.link_skb	= io_opaque_link_skb,
-};
-
 /*
- * The ops of what msg_ubuf points at during a managed send, a struct
+ * What msg_ubuf points at during a managed send is a struct
  * io_opaque_msg_ubuf on the stack of io_opaque_send(), for
- * skb_zerocopy_iter_stream() to find link_skb through. TCP never links it to
+ * skb_zerocopy_iter_stream() to dispatch by type. TCP never links it to
  * an skb, because link_skb has given each skb its own, and it must not: it
  * lives for the one call. The one path that would is fast open, whose SYN
  * takes the msg_ubuf of its first send; a socket that could take that path is
  * not sent managed, and a send never has MSG_FASTOPEN.
  */
-static void io_opaque_msg_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool success)
-{
-	WARN_ON_ONCE(1);
-}
-
-static const struct ubuf_info_ops io_opaque_msg_ubuf_ops = {
-	.complete	= io_opaque_msg_ubuf_complete,
-	.link_skb	= io_opaque_link_skb,
-};
-
 static bool io_opaque_ubuf_holds(const struct io_opaque_ubuf *u, const struct folio *folio)
 {
 	unsigned int i = u->nr;
@@ -9232,7 +9217,7 @@ static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 	struct io_opaque_ubuf *u;
 	int ret = 0;
 
-	if (WARN_ON_ONCE(!uarg || uarg->ops != &io_opaque_ubuf_ops || !iov_iter_is_bvec(from)))
+	if (WARN_ON_ONCE(!uarg || uarg->type != UBUF_TYPE_IO_OPAQUE || !iov_iter_is_bvec(from)))
 		return -EFAULT;
 	if (nr && !skb_zcopy_managed(skb)) {
 		ssize_t spliced;
@@ -9321,7 +9306,7 @@ static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 /*
  * Whether a body that is spliced goes out as managed fragments: when the
  * send calls tcp_sendmsg_locked() itself, not on a socket that TCP fast open
- * could take (see io_opaque_msg_ubuf_ops), and unless the evaluation
+ * could take (see io_opaque_link_skb), and unless the evaluation
  * parameter turned it off. Anywhere else the body is spliced as before.
  */
 static bool io_opaque_sends_managed(const struct sock *sk)
@@ -9736,9 +9721,9 @@ again:
 		if (splice && owned && io_opaque_sends_managed(sk)) {
 			const struct io_opaque_store *store = op->store;
 
-			/* The ubuf_info is whole: its ops, no count, and the store's flags. */
+			/* The ubuf_info is whole: its type, no count, and the store's flags. */
 			mub.uarg = (struct ubuf_info) {
-				.ops = &io_opaque_msg_ubuf_ops,
+				.type = UBUF_TYPE_IO_OPAQUE_MSG,
 				.flags = io_opaque_send_ubuf_flags(store),
 			};
 			mub.pool = READ_ONCE(store->ubuf_pool);

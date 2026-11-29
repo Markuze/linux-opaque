@@ -346,8 +346,6 @@ static int io_opaque_inventory_create(u64 count,
 
 		if (order) {
 			page = alloc_pages(IO_OPAQUE_SETUP_GFP | __GFP_COMP, order);
-			if (page)
-				io_opaque_setup_account(page, IO_OPAQUE_SETUP_PAGE, true);
 		} else {
 			page = io_opaque_inventory_alloc_page();
 		}

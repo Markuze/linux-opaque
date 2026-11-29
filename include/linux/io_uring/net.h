@@ -10,6 +10,12 @@ struct io_uring_cmd;
 struct sk_buff;
 struct ubuf_info;
 
+#ifdef CONFIG_IO_URING_OPAQUE_OBJ
+void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
+			     bool success);
+int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg);
+#endif
+
 #if defined(CONFIG_IO_URING)
 int io_uring_cmd_sock(struct io_uring_cmd *cmd, unsigned int issue_flags);
 void io_tx_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
