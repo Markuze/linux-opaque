@@ -1901,11 +1901,19 @@ static int zcrx_flush_rq(struct io_ring_ctx *ctx, struct io_zcrx_ifq *zcrx,
 	do {
 		struct zcrx_rq *rq = &zcrx->rq;
 
+		if (zcrx_diag_read(zcrx_diag_ptr(zcrx), RAW_HEAD_READ,
+				   READ_ONCE(rq->cached_head)) ==
+		    zcrx_diag_read(zcrx_diag_ptr(zcrx), RAW_EMPTY_READ,
+				   /* Paired with userspace's release-published RQEs. */
+				   smp_load_acquire(&rq->ring->tail)))
+			break;
+
 		scoped_guard(spinlock_bh, &rq->lock) {
 			zcrx_diag(zcrx_diag_ptr(zcrx), RAW_FLUSH_LOCK, 0);
 			nr = zcrx_parse_rq(slots, ZCRX_FLUSH_BATCH, zcrx, rq);
-			zcrx_return_buffers(slots, nr);
 		}
+		if (nr)
+			zcrx_return_buffers(slots, nr);
 
 		total += nr;
 
