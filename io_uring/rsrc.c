@@ -21,6 +21,7 @@
 #include "memmap.h"
 #include "register.h"
 #include "dma-buf.h"
+#include "zcrx.h"
 
 struct io_rsrc_update {
 	struct file			*file;
@@ -196,7 +197,7 @@ static unsigned long io_imu_unaccount_hpages(struct io_ring_ctx *ctx,
 	unsigned long acct = 0;
 	int i;
 
-	if (imu->flags & IO_REGBUF_F_KBUF || !ctx->user)
+	if ((imu->flags & (IO_REGBUF_F_KBUF | IO_REGBUF_F_MAIO)) || !ctx->user)
 		return 0;
 
 	for (i = 0; i < imu->nr_bvecs; i++) {
@@ -225,7 +226,7 @@ static unsigned long io_imu_unaccount_reg_pages(struct io_ring_ctx *ctx,
 	unsigned long acct = 0;
 	int i;
 
-	if (imu->flags & IO_REGBUF_F_KBUF || !ctx->user)
+	if ((imu->flags & (IO_REGBUF_F_KBUF | IO_REGBUF_F_MAIO)) || !ctx->user)
 		return 0;
 
 	for (i = 0; i < imu->nr_bvecs; i++) {
@@ -946,6 +947,91 @@ err:
 	return ERR_PTR(ret);
 }
 
+#ifdef CONFIG_IO_URING_ZCRX
+static void io_release_maio_buf(void *priv)
+{
+	io_zcrx_maio_put(priv);
+}
+
+static struct io_rsrc_node *io_register_maio_buf(struct io_ring_ctx *ctx,
+						 struct io_uring_regbuf_desc *desc)
+{
+	struct io_zcrx_ifq *ifq;
+	struct io_zcrx_area *area;
+	struct io_rsrc_node *node = NULL;
+	struct io_mapped_ubuf *imu = NULL;
+	u64 uaddr = desc->uaddr, end;
+	u32 nr_pages, i;
+	int ret;
+
+	if (desc->__maio_resv || !IS_ALIGNED(uaddr, PAGE_SIZE))
+		return ERR_PTR(-EINVAL);
+
+	ifq = io_zcrx_maio_get(ctx, desc->zcrx_id);
+	if (!ifq)
+		return ERR_PTR(-ENXIO);
+
+	area = ifq->nr_areas ? ifq->areas[0] : NULL;
+	if (!area || !area->mem.is_kernel || !area->kmem ||
+	    READ_ONCE(area->kmem->closed)) {
+		ret = -ENXIO;
+		goto err;
+	}
+	if (desc->size && desc->size != area->mem.size) {
+		ret = -EINVAL;
+		goto err;
+	}
+	if (check_add_overflow(uaddr, (u64)area->mem.size, &end)) {
+		ret = -EOVERFLOW;
+		goto err;
+	}
+	nr_pages = area->nia.num_niovs;
+	if (!nr_pages || ((u64)nr_pages << PAGE_SHIFT) != area->mem.size) {
+		ret = -EINVAL;
+		goto err;
+	}
+
+	node = io_rsrc_node_alloc(ctx, IORING_RSRC_BUFFER);
+	if (!node) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	imu = io_alloc_imu(ctx, nr_pages);
+	if (!imu) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	imu->ubuf = uaddr;
+	imu->len = area->mem.size;
+	imu->nr_bvecs = nr_pages;
+	imu->folio_shift = PAGE_SHIFT;
+	imu->flags = IO_REGBUF_F_MAIO;
+	imu->dir = IO_BUF_SOURCE;
+	imu->release = io_release_maio_buf;
+	imu->priv = ifq;
+	refcount_set(&imu->refs, 1);
+
+	for (i = 0; i < nr_pages; i++)
+		bvec_set_page(&imu->bvec[i], area->mem.pages[i], PAGE_SIZE, 0);
+
+	node->buf = imu;
+	return node;
+err:
+	if (imu)
+		io_free_imu(ctx, imu);
+	if (node)
+		io_cache_free(&ctx->node_cache, node);
+	io_zcrx_maio_put(ifq);
+	return ERR_PTR(ret);
+}
+#else
+static struct io_rsrc_node *io_register_maio_buf(struct io_ring_ctx *ctx,
+						 struct io_uring_regbuf_desc *desc)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+#endif
+
 static struct io_rsrc_node *io_sqe_buffer_register(struct io_ring_ctx *ctx,
 						   struct io_uring_regbuf_desc *desc)
 {
@@ -968,6 +1054,8 @@ static struct io_rsrc_node *io_sqe_buffer_register(struct io_ring_ctx *ctx,
 
 	if (desc->type == IO_REGBUF_TYPE_DMABUF)
 		return io_register_dmabuf_desc(ctx, desc);
+	if (desc->type == IO_REGBUF_TYPE_MAIO)
+		return io_register_maio_buf(ctx, desc);
 
 	if (desc->dmabuf_fd || desc->target_fd)
 		return ERR_PTR(-EINVAL);
@@ -1326,6 +1414,9 @@ static int io_import_fixed(struct io_kiocb *req,
 			return -EFAULT;
 		return io_import_dmabuf_map(req, ddir, iter, imu, len, offset);
 	}
+	if ((imu->flags & IO_REGBUF_F_MAIO) &&
+	    !(import_flags & IO_REGBUF_IMPORT_ALLOW_MAIO))
+		return -EFAULT;
 	if (imu->flags & IO_REGBUF_F_KBUF)
 		return io_import_kbuf(ddir, iter, imu, len, offset);
 
@@ -1399,7 +1490,7 @@ static int io_buffer_acct_cloned_hpages(struct io_ring_ctx *ctx,
 	unsigned long acct = 0;
 	int i, ret = 0;
 
-	if (imu->flags & IO_REGBUF_F_KBUF || !ctx->user)
+	if ((imu->flags & (IO_REGBUF_F_KBUF | IO_REGBUF_F_MAIO)) || !ctx->user)
 		return 0;
 
 	for (i = 0; i < imu->nr_bvecs; i++) {
@@ -1820,6 +1911,9 @@ int __io_import_reg_vec(int ddir, struct iov_iter *iter,
 
 	if (imu->flags & IO_REGBUF_F_DMABUF) {
 		return -EOPNOTSUPP;
+	} else if ((imu->flags & IO_REGBUF_F_MAIO) &&
+		   !(import_flags & IO_REGBUF_IMPORT_ALLOW_MAIO)) {
+		return -EFAULT;
 	} else if (imu->flags & IO_REGBUF_F_KBUF) {
 		int ret = io_kern_bvec_size(iov, nr_iovs, imu, &nr_segs);
 

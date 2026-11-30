@@ -1568,6 +1568,46 @@ static int io_sg_from_iter(struct sk_buff *skb,
 	return ret;
 }
 
+static int io_sg_from_iter_maio(struct sk_buff *skb,
+				struct iov_iter *from, size_t length)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	int frag = shinfo->nr_frags;
+	int ret = 0;
+	struct bvec_iter bi;
+	ssize_t copied = 0;
+	unsigned long truesize = 0;
+
+	skb_zcopy_downgrade_managed(skb);
+	bi.bi_size = min(from->count, length);
+	bi.bi_offset = from->iov_offset;
+	bi.bi_idx = 0;
+
+	while (bi.bi_size && frag < MAX_SKB_FRAGS) {
+		struct bio_vec v = mp_bvec_iter_bvec(from->bvec, bi);
+
+		get_page(v.bv_page);
+		copied += v.bv_len;
+		truesize += PAGE_ALIGN(v.bv_len + v.bv_offset);
+		__skb_fill_page_desc_noacc(shinfo, frag++, v.bv_page,
+					   v.bv_offset, v.bv_len);
+		bvec_iter_advance_single(from->bvec, &bi, v.bv_len);
+	}
+	if (bi.bi_size)
+		ret = -EMSGSIZE;
+
+	shinfo->nr_frags = frag;
+	from->bvec += bi.bi_idx;
+	from->nr_segs -= bi.bi_idx;
+	from->count -= copied;
+	from->iov_offset = bi.bi_offset;
+
+	skb->data_len += copied;
+	skb->len += copied;
+	skb->truesize += truesize;
+	return ret;
+}
+
 static int io_send_zc_import(struct io_kiocb *req,
 			     struct io_async_msghdr *kmsg,
 			     unsigned int issue_flags)
@@ -1581,19 +1621,25 @@ static int io_send_zc_import(struct io_kiocb *req,
 	notif->buf_index = req->buf_index;
 
 	if (!(sr->flags & IORING_SEND_VECTORIZED)) {
-		ret = io_import_reg_buf(notif, &kmsg->msg.msg_iter,
-					(u64)(uintptr_t)sr->buf, sr->len,
-					ITER_SOURCE, issue_flags);
+		ret = __io_import_reg_buf(notif, &kmsg->msg.msg_iter,
+					  (u64)(uintptr_t)sr->buf, sr->len,
+					  ITER_SOURCE, issue_flags,
+					  IO_REGBUF_IMPORT_ALLOW_MAIO);
 	} else {
 		unsigned uvec_segs = kmsg->msg.msg_iter.nr_segs;
 
-		ret = io_import_reg_vec(ITER_SOURCE, &kmsg->msg.msg_iter,
-					notif, &kmsg->vec, uvec_segs,
-					issue_flags);
+		ret = __io_import_reg_vec(ITER_SOURCE, &kmsg->msg.msg_iter,
+					  notif, &kmsg->vec, uvec_segs,
+					  issue_flags,
+					  IO_REGBUF_IMPORT_ALLOW_MAIO);
 	}
 
 	if (unlikely(ret))
 		return ret;
+	if (notif->buf_node && (notif->buf_node->buf->flags & IO_REGBUF_F_MAIO)) {
+		kmsg->msg.sg_from_iter = io_sg_from_iter_maio;
+		io_notif_to_data(notif)->uarg.flags |= SKBFL_SHARED_FRAG;
+	}
 	req->flags &= ~REQ_F_IMPORT_BUFFER;
 	return 0;
 }

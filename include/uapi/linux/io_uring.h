@@ -851,6 +851,7 @@ enum io_uring_regbuf_type {
 	IO_REGBUF_TYPE_EMPTY,
 	IO_REGBUF_TYPE_UADDR,
 	IO_REGBUF_TYPE_DMABUF,
+	IO_REGBUF_TYPE_MAIO,
 
 	__IO_REGBUF_TYPE_MAX,
 };
@@ -861,8 +862,16 @@ struct io_uring_regbuf_desc {
 	__u64 size;
 	__u64 uaddr;
 
-	__s32 dmabuf_fd;
-	__s32 target_fd;
+	union {
+		struct {
+			__s32 dmabuf_fd;
+			__s32 target_fd;
+		};
+		struct {
+			__u32 zcrx_id;
+			__u32 __maio_resv;
+		};
+	};
 	__u64 __resv[6];
 };
 
