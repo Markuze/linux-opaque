@@ -3,6 +3,7 @@
 #include <linux/init.h>
 #include <linux/errno.h>
 #include <linux/mm.h>
+#include <linux/huge_mm.h>
 #include <linux/mman.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -377,7 +378,9 @@ __cold int io_uring_mmap(struct file *file, struct vm_area_struct *vma)
 	case IORING_OFF_CQ_RING:
 		page_limit = (sz + PAGE_SIZE - 1) >> PAGE_SHIFT;
 		break;
-	case IORING_MAP_OFF_ZCRX_AREA:
+	case IORING_MAP_OFF_ZCRX_AREA: {
+		unsigned int id;
+
 		/*
 		 * The pages belong to the kernel and the area. A private
 		 * mapping would copy a page on the first write. Mappings
@@ -386,8 +389,10 @@ __cold int io_uring_mmap(struct file *file, struct vm_area_struct *vma)
 		 */
 		if (!(vma->vm_flags & VM_SHARED))
 			return -EINVAL;
-		vm_flags_set(vma, VM_DONTDUMP | VM_DONTCOPY);
-		break;
+		if (!io_zcrx_mmap_id(offset, &id))
+			return -EINVAL;
+		return io_zcrx_maio_mmap(ctx, id, vma);
+	}
 	case IORING_MAP_OFF_OPAQUE_RX:
 	case IORING_MAP_OFF_OPAQUE_RX_ACK:
 		region = io_mmap_get_region(ctx, vma->vm_pgoff);
@@ -410,6 +415,9 @@ unsigned long io_uring_get_unmapped_area(struct file *filp, unsigned long addr,
 					 unsigned long flags)
 {
 	struct io_ring_ctx *ctx = filp->private_data;
+#if !defined(SHM_COLOUR) && defined(CONFIG_ARCH_SUPPORTS_PMD_PFNMAP)
+	bool is_zcrx_area = false;
+#endif
 	void *ptr;
 
 	/*
@@ -419,6 +427,12 @@ unsigned long io_uring_get_unmapped_area(struct file *filp, unsigned long addr,
 	 */
 	if (addr)
 		return -EINVAL;
+
+#if !defined(SHM_COLOUR) && defined(CONFIG_ARCH_SUPPORTS_PMD_PFNMAP)
+	if ((u64)pgoff <= (U64_MAX >> PAGE_SHIFT))
+		is_zcrx_area = (((u64)pgoff << PAGE_SHIFT) & IORING_OFF_MMAP_MASK) ==
+			       IORING_MAP_OFF_ZCRX_AREA;
+#endif
 
 	guard(mutex)(&ctx->mmap_lock);
 
@@ -447,6 +461,10 @@ unsigned long io_uring_get_unmapped_area(struct file *filp, unsigned long addr,
 	pgoff = addr >> PAGE_SHIFT;
 #else
 	addr = 0UL;
+#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
+	if (is_zcrx_area && len >= PMD_SIZE)
+		return thp_get_unmapped_area(filp, addr, len, pgoff, flags);
+#endif
 #endif
 	return mm_get_unmapped_area(filp, addr, len, pgoff, flags);
 }

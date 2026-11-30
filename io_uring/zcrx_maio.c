@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/mm.h>
+#include <linux/huge_mm.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
 #include <linux/sort.h>
@@ -26,6 +27,7 @@
 #include <uapi/linux/io_uring.h>
 
 #include "io_uring.h"
+#include "memmap.h"
 #include "rsrc.h"
 #include "zcrx.h"
 #include "opaque_gc.h"
@@ -89,6 +91,14 @@ static int io_zcrx_kmem_alloc_pages(struct page **pages, unsigned long nr_pages
 					   ilog2(nr_pages - done));
 		struct page *page;
 		unsigned long i;
+
+		/*
+		 * Keep slot indices naturally aligned to chunk order so a
+		 * fallback to a smaller order re-aligns onto the next 2 MiB
+		 * boundary instead of straddling subsequent PMD windows.
+		 */
+		if (order && (done & ((1UL << order) - 1)))
+			order = min_t(unsigned int, order, __ffs(done));
 
 		for (;;) {
 			gfp_t gfp = GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN;
@@ -326,6 +336,30 @@ int io_zcrx_kmem_init_area(struct io_zcrx_area *area)
 	}
 	sort(kmem->chunks, kmem->nr_chunks, sizeof(kmem->chunks[0]),
 	     io_zcrx_kchunk_cmp, NULL);
+#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
+	if (nr >= HPAGE_PMD_NR) {
+		u32 nr_pmds = nr >> PMD_ORDER;
+
+		kmem->pmd_map = kvcalloc(BITS_TO_LONGS(nr_pmds),
+					 sizeof(*kmem->pmd_map),
+					 GFP_KERNEL_ACCOUNT);
+		if (!kmem->pmd_map)
+			return -ENOMEM;
+		for (i = 0; i < nr_pmds; i++) {
+			u32 base = i << PMD_ORDER;
+			unsigned long pfn = page_to_pfn(pages[base]);
+			u32 j;
+
+			if (!IS_ALIGNED(pfn, HPAGE_PMD_NR))
+				continue;
+			for (j = 1; j < HPAGE_PMD_NR; j++)
+				if (page_to_pfn(pages[base + j]) != pfn + j)
+					break;
+			if (j == HPAGE_PMD_NR)
+				__set_bit(i, kmem->pmd_map);
+		}
+	}
+#endif
 	return io_opaque_gc_init(area);
 }
 
@@ -355,10 +389,118 @@ void io_zcrx_kmem_free_area(struct io_zcrx_area *area)
 	kvfree(kmem->limbo);
 	kvfree(kmem->gc_slots);
 	kvfree(kmem->state);
+	kvfree(kmem->pmd_map);
 	kvfree(kmem->chunks);
 	kfree(kmem);
 	area->kmem = NULL;
 }
+
+#ifdef CONFIG_MMU
+static void io_zcrx_maio_vm_open(struct vm_area_struct *vma)
+{
+	struct io_zcrx_ifq *ifq = vma->vm_private_data;
+
+	zcrx_diag_do(zcrx_diag_ptr(ifq), BIND_GET, refcount_inc(&ifq->refs));
+	zcrx_diag_do(zcrx_diag_ptr(ifq), BIND_USER_GET, refcount_inc(&ifq->maio_users));
+}
+
+static void io_zcrx_maio_vm_close(struct vm_area_struct *vma)
+{
+	struct io_zcrx_ifq *ifq = vma->vm_private_data;
+
+	io_zcrx_maio_put(ifq);
+}
+
+static vm_fault_t io_zcrx_maio_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct io_zcrx_ifq *ifq = vma->vm_private_data;
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+
+	if (vmf->pgoff >= area->nia.num_niovs)
+		return VM_FAULT_SIGBUS;
+	return vmf_insert_pfn(vma, vmf->address,
+			      page_to_pfn(area->mem.pages[vmf->pgoff]));
+}
+
+#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
+static vm_fault_t io_zcrx_maio_huge_fault(struct vm_fault *vmf,
+					  unsigned int order)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct io_zcrx_ifq *ifq = vma->vm_private_data;
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	unsigned long start = ALIGN_DOWN(vmf->address, PMD_SIZE);
+	unsigned long end = start + PMD_SIZE;
+	unsigned long pgoff;
+	u32 pmd_idx;
+
+	if (order != PMD_ORDER)
+		return VM_FAULT_FALLBACK;
+	if (start < vma->vm_start || end > vma->vm_end)
+		return VM_FAULT_FALLBACK;
+	pgoff = vma->vm_pgoff + ((start - vma->vm_start) >> PAGE_SHIFT);
+	if (!IS_ALIGNED(pgoff, HPAGE_PMD_NR))
+		return VM_FAULT_FALLBACK;
+	if (pgoff + HPAGE_PMD_NR > area->nia.num_niovs)
+		return VM_FAULT_FALLBACK;
+	pmd_idx = pgoff >> PMD_ORDER;
+	if (!area->kmem->pmd_map || !test_bit(pmd_idx, area->kmem->pmd_map))
+		return VM_FAULT_FALLBACK;
+	return vmf_insert_pfn_pmd(vmf, page_to_pfn(area->mem.pages[pgoff]),
+				  !!(vma->vm_flags & VM_WRITE));
+}
+#endif
+
+static const struct vm_operations_struct io_zcrx_maio_vm_ops = {
+	.open		= io_zcrx_maio_vm_open,
+	.close		= io_zcrx_maio_vm_close,
+	.fault		= io_zcrx_maio_fault,
+#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
+	.huge_fault	= io_zcrx_maio_huge_fault,
+#endif
+};
+
+int io_zcrx_maio_mmap(struct io_ring_ctx *ctx, unsigned int id,
+		      struct vm_area_struct *vma)
+{
+	struct io_zcrx_ifq *ifq;
+	size_t sz = vma->vm_end - vma->vm_start;
+
+	lockdep_assert_held(&ctx->mmap_lock);
+	ifq = xa_load(&ctx->zcrx_ctxs, id);
+	if (!ifq || !ifq->maio || !ifq->nr_areas)
+		return -EINVAL;
+	if (!sz || sz > io_region_size(&ifq->area_region))
+		return -EINVAL;
+	if (!zcrx_diag_result(zcrx_diag_ptr(ifq), BIND_GET,
+			      refcount_inc_not_zero(&ifq->refs)))
+		return -EINVAL;
+	if (!zcrx_diag_result(zcrx_diag_ptr(ifq), BIND_USER_GET,
+			      refcount_inc_not_zero(&ifq->maio_users))) {
+		io_put_zcrx_ifq(ifq);
+		return -EINVAL;
+	}
+
+	/*
+	 * Map MAIO order-0 pages with VM_PFNMAP so contiguous 2 MiB chunks
+	 * install hardware PMDs via huge_fault without raising page mapcounts
+	 * or holding head pages out of page-pool I/O. The VMA holds its own
+	 * ifq/maio_users reference so area pages stay pinned until munmap().
+	 */
+	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
+	vma->vm_pgoff = 0;
+	vma->vm_private_data = ifq;
+	vma->vm_ops = &io_zcrx_maio_vm_ops;
+	return 0;
+}
+#else
+int io_zcrx_maio_mmap(struct io_ring_ctx *ctx, unsigned int id,
+		      struct vm_area_struct *vma)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /*
  * Find the slot of a page. Return false if the page is not in the area. The

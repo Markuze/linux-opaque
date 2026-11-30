@@ -159,6 +159,8 @@ struct io_zcrx_kmem {
 	/* Sorted by base_pfn. Never changes after the area is created. */
 	struct io_zcrx_kchunk	*chunks;
 	u32			nr_chunks;
+	/* One bit per PMD-aligned 2 MiB slot window with contiguous aligned PFNs. */
+	unsigned long		*pmd_map;
 	/* Per-slot authority. LIMBO/token changes additionally hold alloc_lock. */
 	u32			*state;
 	struct io_zcrx_slot_cpu __percpu *cpu;
@@ -348,6 +350,8 @@ extern const struct memory_provider_ops io_uring_pp_maio_ops;
 /* zcrx_maio.c */
 int io_zcrx_kmem_import(struct io_zcrx_ifq *ifq, struct io_zcrx_mem *mem,
 			const struct io_uring_zcrx_area_reg *area_reg);
+int io_zcrx_maio_mmap(struct io_ring_ctx *ctx, unsigned int id,
+		      struct vm_area_struct *vma);
 void io_zcrx_kmem_release(struct io_zcrx_area *area);
 int io_zcrx_kmem_init_area(struct io_zcrx_area *area);
 void io_zcrx_kmem_free_area(struct io_zcrx_area *area);
@@ -486,6 +490,12 @@ static inline struct io_mapped_region *io_zcrx_get_area_region(struct io_ring_ct
 
 static inline int io_zcrx_ctrl(struct io_ring_ctx *ctx,
 				void __user *arg, unsigned nr_arg)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int io_zcrx_maio_mmap(struct io_ring_ctx *ctx, unsigned int id,
+				    struct vm_area_struct *vma)
 {
 	return -EOPNOTSUPP;
 }
