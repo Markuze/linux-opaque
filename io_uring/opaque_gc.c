@@ -9,6 +9,7 @@
 #define OPAQUE_GC_DELAY_MS 100
 #define OPAQUE_GC_FREES 1000
 #define OPAQUE_GC_BATCH 4096
+#define OPAQUE_GC_SLOT_BATCH 64
 /* Scheduling hint only: at 4 KiB, start after about 2 MiB of retired extents. */
 #define OPAQUE_GC_EARLY_SLOTS 512
 /* Base spacing; no-progress pressure waves back off to the ordinary cap. */
@@ -76,6 +77,17 @@ struct io_opaque_gc {
 	u32 wave_slots;
 	bool scan_requested, queued, running;
 	struct list_head gauge_link;
+	/* run_lock-owned scratch for batched provider lock acquisitions. */
+	struct io_opaque_gc_slot *batch_slots[OPAQUE_GC_SLOT_BATCH];
+	struct io_zcrx_gc_token *batch_tokens[OPAQUE_GC_SLOT_BATCH];
+	u32 batch_slot_idx[OPAQUE_GC_SLOT_BATCH];
+	int batch_rets[OPAQUE_GC_SLOT_BATCH];
+	u8 batch_map[OPAQUE_GC_SLOT_BATCH];
+	bool batch_done[OPAQUE_GC_SLOT_BATCH];
+	bool batch_progress[OPAQUE_GC_SLOT_BATCH];
+	bool batch_retry[OPAQUE_GC_SLOT_BATCH];
+	bool batch_release[OPAQUE_GC_SLOT_BATCH];
+	bool batch_finish[OPAQUE_GC_SLOT_BATCH];
 	struct io_opaque_gc_slot slots[];
 };
 
@@ -146,10 +158,17 @@ static bool opaque_gc_root_valid(struct io_opaque_gc *gc, struct io_opaque_data 
 {
 	u32 slot;
 
-	return root->area && root->units &&
-	       (root->ref == IO_OPAQUE_REF_PAGE || root->ref == IO_OPAQUE_REF_MAIO ||
-		root->ref == IO_OPAQUE_REF_PP) &&
-	       io_zcrx_kmem_lookup(gc->area, root->page, &slot);
+	if (!root->area || !root->units ||
+	    (root->ref != IO_OPAQUE_REF_PAGE && root->ref != IO_OPAQUE_REF_MAIO &&
+	     root->ref != IO_OPAQUE_REF_PP))
+		return false;
+	if (root->gc_slot < gc->area->nia.num_niovs &&
+	    gc->area->mem.pages[root->gc_slot] == root->page)
+		return true;
+	if (!io_zcrx_kmem_lookup(gc->area, root->page, &slot))
+		return false;
+	root->gc_slot = slot;
+	return true;
 }
 
 static bool opaque_gc_enroll_root(struct io_opaque_gc *gc, struct io_opaque_data *data,
@@ -158,7 +177,6 @@ static bool opaque_gc_enroll_root(struct io_opaque_gc *gc, struct io_opaque_data
 	struct io_opaque_gc_slot *slot;
 
 	if (!root->gc_refs++) {
-		io_zcrx_kmem_lookup(gc->area, root->page, &root->gc_slot);
 		root->gc_store = data->chain_store;
 		slot = &gc->slots[root->gc_slot];
 		if (list_empty(&slot->roots)) {
@@ -210,35 +228,62 @@ static bool opaque_gc_root_done(struct io_opaque_gc *gc, struct io_opaque_data *
 	return root->gc_done;
 }
 
-static void opaque_gc_finish(struct io_opaque_gc *gc, struct io_opaque_data *data)
+static void opaque_gc_finish_batch(struct io_opaque_gc *gc, struct list_head *done)
 {
-	struct io_opaque_store *store = data->chain_store;
+	struct io_opaque_store *last_store = NULL;
+	struct io_opaque_data *data, *next;
+	u64 acc_charge = 0;
 
-	list_del_init(&data->gc_link);
-	if (data->gc_enrolled)
-		opaque_gc_walk(gc, data, opaque_gc_remove_root);
+	if (list_empty(done))
+		return;
+	list_for_each_entry(data, done, gc_link) {
+		if (data->gc_enrolled)
+			opaque_gc_walk(gc, data, opaque_gc_remove_root);
+	}
 	spin_lock(&gc->lock);
 	zcrx_diag(gc_diag(gc), GC_FINISH_PENDING_LOCK, 0);
-	gc->pending--;
+	list_for_each_entry(data, done, gc_link) {
+		struct io_opaque_store *store = data->chain_store;
+
+		gc->pending--;
+		if (!--store->gc_pending)
+			list_del_init(&store->gc_pressure);
+	}
 	if (!gc->pending)
 		opaque_gc_set_backoff(gc, 0);
-	if (!--store->gc_pending)
-		list_del_init(&store->gc_pressure);
 	zcrx_diag(gc_diag(gc), GC_FINISH_PENDING_UNLOCK, 0);
 	spin_unlock(&gc->lock);
-	io_opaque_gc_finish_data(store, data);
-	io_opaque_put(store);
+
+	list_for_each_entry_safe(data, next, done, gc_link) {
+		struct io_opaque_store *store = data->chain_store;
+
+		list_del_init(&data->gc_link);
+		if (last_store && last_store != store) {
+			io_opaque_gc_flush_budget(last_store, acc_charge);
+			io_opaque_put(last_store);
+			last_store = NULL;
+			acc_charge = 0;
+		}
+		acc_charge += io_opaque_gc_finish_data_charge(store, data);
+		if (!last_store)
+			last_store = store;
+		else
+			io_opaque_put(store);
+		cond_resched();
+	}
+	if (last_store) {
+		io_opaque_gc_flush_budget(last_store, acc_charge);
+		io_opaque_put(last_store);
+	}
 }
 
 /* A completed token describes the preceding use even if a refill has already
  * reused this page. Only roots whose physical references were handed off by
  * that claim become done; newly arrived roots must earn their own claim. */
-static bool opaque_gc_complete(struct io_opaque_gc *gc, struct io_opaque_gc_slot *slot)
+static void opaque_gc_mark_slot_done(struct io_opaque_gc *gc, struct io_opaque_gc_slot *slot)
 {
 	struct io_opaque_backing *root, *next;
 
-	if (!slot->token.ifq || io_zcrx_maio_gc_complete(&slot->token) != 1)
-		return false;
 	slot->ended = false;
 	list_for_each_entry_safe(root, next, &slot->roots, gc_link) {
 		if (!root->gc_released)
@@ -250,89 +295,198 @@ static bool opaque_gc_complete(struct io_opaque_gc *gc, struct io_opaque_gc_slot
 		list_del_init(&slot->active);
 		gc->nr_slots--;
 	}
-	return true;
 }
 
-static bool opaque_gc_release_slot(struct io_opaque_gc *gc, struct io_opaque_gc_slot *slot,
-				   bool *retry)
+static bool opaque_gc_slot_ready_release(struct io_opaque_gc *gc,
+					 struct io_opaque_gc_slot *slot,
+					 bool *can_finish)
 {
-	struct io_zcrx_ifq *ifq = gc->area->ifq;
 	struct io_opaque_backing *root;
 	struct page *page;
 	u32 ordinary = 0, pool = 0;
 	bool release = false;
-	bool progress;
-	int ret;
 
-	progress = opaque_gc_complete(gc, slot);
-	*retry = progress;
+	*can_finish = false;
 	if (list_empty(&slot->roots))
-		return progress;
+		return false;
 	page = list_first_entry(&slot->roots, struct io_opaque_backing, gc_link)->page;
 	list_for_each_entry(root, &slot->roots, gc_link) {
 		if (root->gc_released)
 			continue;
 		if (zcrx_diag_read(gc_diag(gc), GC_ROOT_REFS,
 				   refcount_read(&root->refs)) != root->gc_refs)
-			return progress;
+			return false;
 		if (root->ref == IO_OPAQUE_REF_PAGE) {
 			if (check_add_overflow(ordinary, (u32)root->units, &ordinary))
-				return progress;
+				return false;
 		} else if (check_add_overflow(pool, (u32)root->units, &pool)) {
-			return progress;
+			return false;
 		}
 		release = true;
 	}
-	if (release) {
-		/* Pool fields are only pinned by a pool reference. With none of ours,
-		 * do not read them: the provider token can wait for actual LIMBO. */
-		if (pool && zcrx_diag_read(gc_diag(gc), GC_POOL_REFS,
-					   atomic_long_read(&page->pp_ref_count)) != pool)
-			return progress;
-		if (slot->token.ifq && !slot->ended &&
-		    check_add_overflow(ordinary, 1U, &ordinary))
-			return progress;
-		if (!page_pool_page_is_quiet_except(page, ordinary))
-			return progress;
-		if (!slot->token.ifq) {
-			ret = 0;
-			if (!ret)
-				ret = io_zcrx_maio_gc_quarantine_begin(ifq, page, &slot->token);
-			if (ret) {
-				*retry = false;
-				if (ret == -EAGAIN) {
-					if (slot->begin_retries < OPAQUE_GC_BEGIN_RETRIES) {
-						slot->begin_retries++;
-						gc->stats.begin_retries++;
-						*retry = true;
-					}
-				} else {
-					gc->stats.permanent_errors++;
-					WARN_ONCE(1, "opaque GC quarantine_begin failed: %d\n",
-						  ret);
+	if (!release) {
+		*can_finish = true;
+		return false;
+	}
+	/*
+	 * Pool fields are only pinned by a pool reference. With none of ours,
+	 * do not read them: the provider token can wait for actual LIMBO.
+	 */
+	if (pool && zcrx_diag_read(gc_diag(gc), GC_POOL_REFS,
+				   atomic_long_read(&page->pp_ref_count)) != pool)
+		return false;
+	if (slot->token.ifq && !slot->ended &&
+	    check_add_overflow(ordinary, 1U, &ordinary))
+		return false;
+	return page_pool_page_is_quiet_except(page, ordinary);
+}
+
+static bool opaque_gc_release_batch(struct io_opaque_gc *gc, u32 nr)
+{
+	struct io_zcrx_ifq *ifq = gc->area->ifq;
+	struct io_opaque_gc_slot **slots = gc->batch_slots;
+	bool any_progress = false;
+	u32 i, k, cnt;
+
+	/* Phase A: complete any tokens carried over from an earlier wave. */
+	cnt = 0;
+	for (i = 0; i < nr; i++) {
+		gc->batch_progress[i] = false;
+		gc->batch_retry[i] = false;
+		gc->batch_release[i] = false;
+		gc->batch_finish[i] = false;
+		if (slots[i]->token.ifq) {
+			gc->batch_tokens[cnt] = &slots[i]->token;
+			gc->batch_map[cnt] = i;
+			cnt++;
+		}
+	}
+	if (cnt) {
+		io_zcrx_maio_gc_complete_batch(ifq, gc->batch_tokens,
+					       gc->batch_done, cnt, false);
+		for (k = 0; k < cnt; k++) {
+			if (!gc->batch_done[k])
+				continue;
+			i = gc->batch_map[k];
+			opaque_gc_mark_slot_done(gc, slots[i]);
+			gc->batch_progress[i] = true;
+			gc->batch_retry[i] = true;
+		}
+	}
+
+	/* Phase B: inspect ready cohorts and batch quarantine_begin. */
+	cnt = 0;
+	for (i = 0; i < nr; i++) {
+		if (!opaque_gc_slot_ready_release(gc, slots[i], &gc->batch_finish[i]))
+			continue;
+		if (!slots[i]->token.ifq) {
+			gc->batch_slot_idx[cnt] = slots[i] - gc->slots;
+			gc->batch_tokens[cnt] = &slots[i]->token;
+			gc->batch_map[cnt] = i;
+			cnt++;
+		} else {
+			gc->batch_release[i] = true;
+		}
+	}
+	if (cnt) {
+		io_zcrx_maio_gc_quarantine_begin_batch(ifq, gc->batch_slot_idx,
+						       gc->batch_tokens,
+						       gc->batch_rets, cnt);
+		for (k = 0; k < cnt; k++) {
+			int ret = gc->batch_rets[k];
+
+			i = gc->batch_map[k];
+			if (!ret) {
+				gc->batch_release[i] = true;
+				continue;
+			}
+			gc->batch_retry[i] = false;
+			if (ret == -EAGAIN) {
+				if (slots[i]->begin_retries < OPAQUE_GC_BEGIN_RETRIES) {
+					slots[i]->begin_retries++;
+					gc->stats.begin_retries++;
+					gc->batch_retry[i] = true;
 				}
-				return progress;
+			} else {
+				gc->stats.permanent_errors++;
+				WARN_ONCE(1, "opaque GC quarantine_begin failed: %d\n", ret);
 			}
 		}
-		/* Our logical refs make these exact physical units exclusively ours.
-		 * Quarantine prevents pool caching. A racing GUP/map or tap remains
-		 * visible to the provider and cannot authorize metadata reuse here. */
-		list_for_each_entry(root, &slot->roots, gc_link)
+	}
+
+	/* Phase C: release backing pool/page refs outside alloc_lock. */
+	for (i = 0; i < nr; i++) {
+		struct io_opaque_backing *root;
+
+		if (!gc->batch_release[i])
+			continue;
+		list_for_each_entry(root, &slots[i]->roots, gc_link)
 			if (!root->gc_released)
 				io_opaque_gc_release_backing(root->gc_store, root);
-		progress = true;
+		gc->batch_progress[i] = true;
+		gc->batch_retry[i] = true;
+		gc->batch_finish[i] = true;
 	}
-	if (slot->token.ifq && !slot->ended &&
-	    !io_zcrx_maio_gc_quarantine_end(&slot->token)) {
-		slot->ended = true;
-		progress = true;
+
+	/* Phase D: batch quarantine_end, then one reclaim + complete pass. */
+	cnt = 0;
+	for (i = 0; i < nr; i++) {
+		if (gc->batch_finish[i] && slots[i]->token.ifq && !slots[i]->ended) {
+			gc->batch_tokens[cnt] = &slots[i]->token;
+			gc->batch_map[cnt] = i;
+			cnt++;
+		}
 	}
-	if (slot->ended) {
-		io_zcrx_maio_gc_reclaim(ifq);
+	if (cnt) {
+		io_zcrx_maio_gc_quarantine_end_batch(ifq, gc->batch_tokens,
+						     gc->batch_rets, cnt);
+		for (k = 0; k < cnt; k++) {
+			if (gc->batch_rets[k])
+				continue;
+			i = gc->batch_map[k];
+			slots[i]->ended = true;
+			gc->batch_progress[i] = true;
+			gc->batch_retry[i] = true;
+		}
 	}
-	progress = opaque_gc_complete(gc, slot) || progress;
-	*retry = progress;
-	return progress;
+
+	cnt = 0;
+	for (i = 0; i < nr; i++) {
+		if (gc->batch_finish[i] && slots[i]->ended) {
+			gc->batch_tokens[cnt] = &slots[i]->token;
+			gc->batch_map[cnt] = i;
+			cnt++;
+		}
+	}
+	if (cnt) {
+		io_zcrx_maio_gc_complete_batch(ifq, gc->batch_tokens,
+					       gc->batch_done, cnt, true);
+		for (k = 0; k < cnt; k++) {
+			if (!gc->batch_done[k])
+				continue;
+			i = gc->batch_map[k];
+			opaque_gc_mark_slot_done(gc, slots[i]);
+			gc->batch_progress[i] = true;
+			gc->batch_retry[i] = true;
+		}
+	}
+
+	for (i = 0; i < nr; i++) {
+		struct io_opaque_gc_slot *slot = slots[i];
+		bool changed = gc->batch_progress[i];
+
+		any_progress |= changed;
+		gc->held_progress |= changed && slot->stalled;
+		if (!list_empty(&slot->roots)) {
+			if (gc->batch_retry[i]) {
+				list_move_tail(&slot->active, &gc->active);
+				slot->held = false;
+			}
+			if (!changed)
+				slot->stalled = true;
+		}
+	}
+	return any_progress;
 }
 
 static unsigned long opaque_gc_now(struct io_opaque_gc *gc);
@@ -342,7 +496,7 @@ static void opaque_gc_schedule(struct io_opaque_gc *gc, unsigned long delay)
 	lockdep_assert_held(&gc->lock);
 	gc->queued = true;
 	gc->scheduled_at = opaque_gc_now(gc) + delay;
-	mod_delayed_work(system_unbound_wq, &gc->work, delay);
+	mod_delayed_work(system_dfl_wq, &gc->work, delay);
 }
 
 /*
@@ -464,6 +618,7 @@ static void opaque_gc_work(struct work_struct *work)
 	u64 epoch, walks, retries, errors;
 	bool put = false, prompt, progress = false;
 	LIST_HEAD(arrivals);
+	LIST_HEAD(done_versions);
 
 	zcrx_diag_migrate_begin(gc_diag(gc));
 	mutex_lock(&gc->run_lock);
@@ -518,7 +673,7 @@ static void opaque_gc_work(struct work_struct *work)
 		/* A malformed chain uses independent owner tags. Invalid roots are
 		 * outside that recovery contract, as they are for ordinary FREE. */
 		if (WARN_ON_ONCE(!opaque_gc_walk(gc, data, opaque_gc_root_valid))) {
-			opaque_gc_finish(gc, data);
+			list_move_tail(&data->gc_link, &done_versions);
 			progress = true;
 			continue;
 		}
@@ -527,6 +682,8 @@ static void opaque_gc_work(struct work_struct *work)
 		list_move_tail(&data->gc_link, &gc->next_zone);
 		cond_resched();
 	}
+	if (!list_empty(&done_versions))
+		opaque_gc_finish_batch(gc, &done_versions);
 	if (!gc->sweeping) {
 		list_splice_tail_init(&gc->fresh, &gc->active);
 		list_splice_tail_init(&gc->next_zone, &gc->zone);
@@ -561,31 +718,24 @@ static void opaque_gc_work(struct work_struct *work)
 	 * Unchanged members are visited once per sweep; only actual one-shot token
 	 * progress retries a member. New arrivals cannot extend this finite wave.
 	 */
-	for (slots = 0; slots < OPAQUE_GC_BATCH && !list_empty(&gc->active); slots++) {
-		bool changed, retry;
+	while (slots < OPAQUE_GC_BATCH && !list_empty(&gc->active)) {
+		u32 batch_nr = 0;
 
-		slot = list_first_entry(&gc->active, struct io_opaque_gc_slot, active);
-		if (slot->retry_seq != gc->wave_seq) {
-			slot->retry_seq = gc->wave_seq;
-			slot->begin_retries = 0;
-		}
-		list_move_tail(&slot->active, &gc->visited);
-		slot->held = true;
-		slot->held_seq = gc->held_seq;
-		changed = opaque_gc_release_slot(gc, slot, &retry);
-		progress |= changed;
-		gc->held_progress |= changed && slot->stalled;
-		if (!list_empty(&slot->roots)) {
-			if (retry) {
-				/* Finish this finite token transition before checking versions.
-				 * Never rewalk all checked versions for unrelated progress.
-				 */
-				list_move_tail(&slot->active, &gc->active);
-				slot->held = false;
+		while (batch_nr < OPAQUE_GC_SLOT_BATCH &&
+		       slots + batch_nr < OPAQUE_GC_BATCH &&
+		       !list_empty(&gc->active)) {
+			slot = list_first_entry(&gc->active, struct io_opaque_gc_slot, active);
+			if (slot->retry_seq != gc->wave_seq) {
+				slot->retry_seq = gc->wave_seq;
+				slot->begin_retries = 0;
 			}
-			if (!changed)
-				slot->stalled = true;
+			list_move_tail(&slot->active, &gc->visited);
+			slot->held = true;
+			slot->held_seq = gc->held_seq;
+			gc->batch_slots[batch_nr++] = slot;
 		}
+		progress |= opaque_gc_release_batch(gc, batch_nr);
+		slots += batch_nr;
 		cond_resched();
 	}
 	/* Do not classify a ready large version as held before visiting its last
@@ -596,11 +746,12 @@ static void opaque_gc_work(struct work_struct *work)
 		data = list_first_entry(&gc->zone, struct io_opaque_data, gc_link);
 		list_move_tail(&data->gc_link, &gc->checked);
 		if (opaque_gc_walk(gc, data, opaque_gc_root_done)) {
-			opaque_gc_finish(gc, data);
+			list_move_tail(&data->gc_link, &done_versions);
 			progress = true;
 		}
-		cond_resched();
 	}
+	if (!list_empty(&done_versions))
+		opaque_gc_finish_batch(gc, &done_versions);
 	if (slots == OPAQUE_GC_BATCH) {
 		gc->stats.full_batches++;
 		io_opaque_count(IO_OPAQUE_STAT_GC_FULL_BATCHES, 1);
@@ -891,10 +1042,7 @@ void io_opaque_gc_drain_store(struct io_opaque_store *store)
 	list_for_each_entry_safe(data, next, &gc->next_zone, gc_link)
 		if (data->chain_store == store)
 			list_move_tail(&data->gc_link, &cancel);
-	while (!list_empty(&cancel)) {
-		data = list_first_entry(&cancel, struct io_opaque_data, gc_link);
-		opaque_gc_finish(gc, data);
-	}
+	opaque_gc_finish_batch(gc, &cancel);
 	io_opaque_count(IO_OPAQUE_STAT_GC_VERSION_WALKS, gc->stats.version_walks - walks);
 	zcrx_diag_do(gc_diag(gc), GC_DRAIN_RUN_UNLOCK, mutex_unlock(&gc->run_lock));
 	/* An already scheduled callback only retires its work reference if the

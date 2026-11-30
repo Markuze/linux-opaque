@@ -48,6 +48,9 @@ static inline u32 io_opaque_gc_backoff_level(void) { return 0; }
 /* The collector retains logical refs/metadata while relinquishing physical refs. */
 void io_opaque_gc_release_backing(struct io_opaque_store *store,
 				  struct io_opaque_backing *backing);
+u64 io_opaque_gc_finish_data_charge(struct io_opaque_store *store,
+				    struct io_opaque_data *data);
+void io_opaque_gc_flush_budget(struct io_opaque_store *store, u64 charge);
 void io_opaque_gc_finish_data(struct io_opaque_store *store, struct io_opaque_data *data);
 
 #endif

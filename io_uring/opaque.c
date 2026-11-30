@@ -1116,12 +1116,60 @@ static bool io_opaque_release_private(struct io_opaque_store *store,
 	       refcount_read(&backing->refs) == 1;
 }
 
+static u64 io_opaque_backing_recycle(struct io_opaque_store *store,
+				     struct io_opaque_backing *backing)
+{
+	struct io_opaque_chunk *chunk = container_of(backing, struct io_opaque_chunk, backing);
+
+	if (store->chunk_pool) {
+		io_opaque_chunk_recycle(store, chunk);
+		return 0;
+	}
+	return io_opaque_block_put(chunk->block, 1);
+}
+
+static u64 io_opaque_backing_done_locked(struct io_opaque_store *store,
+					 struct io_opaque_backing *backing,
+					 bool released,
+					 struct io_opaque_handoff **wake_out,
+					 struct io_opaque_handoff **handoff_out,
+					 bool *recycle_out)
+{
+	struct io_opaque_handoff *handoff;
+	u64 charge = released ? backing->charge : 0;
+	s64 state;
+
+	lockdep_assert_held(&store->transient_lock);
+	*wake_out = NULL;
+	*handoff_out = NULL;
+	*recycle_out = false;
+	/* Corrupt pin accounting must not borrow into the mode bits or owner count. */
+	if (WARN_ON_ONCE(!io_opaque_release_pins(backing)))
+		return charge;
+	handoff = backing->handoff;
+	if (released)
+		atomic64_or(IO_OPAQUE_RELEASE_DONE, &backing->release_state);
+	if (handoff && handoff->active) {
+		handoff->released += charge;
+		charge = 0;
+		if (!--handoff->pending) {
+			refcount_inc(&handoff->refs);
+			*wake_out = handoff;
+		}
+	}
+	state = atomic64_dec_return(&backing->release_state);
+	if (!(state & IO_OPAQUE_RELEASE_PINS) && (state & IO_OPAQUE_RELEASE_DONE)) {
+		*handoff_out = handoff;
+		*recycle_out = true;
+	}
+	return charge;
+}
+
 /* A prepared put pins root metadata until all prepared puts have finished. */
 static u64 io_opaque_backing_done(struct io_opaque_store *store,
 				  struct io_opaque_backing *backing, bool released)
 {
-	struct io_opaque_chunk *chunk = container_of(backing, struct io_opaque_chunk, backing);
-	struct io_opaque_handoff *handoff, *wake = NULL;
+	struct io_opaque_handoff *handoff = NULL, *wake = NULL;
 	u64 charge = released ? backing->charge : 0;
 	bool recycle;
 	s64 state = atomic64_read(&backing->release_state);
@@ -1140,28 +1188,12 @@ static u64 io_opaque_backing_done(struct io_opaque_store *store,
 		/* A nonfinal finisher must never touch the root after dropping its pin. */
 		if (next != IO_OPAQUE_RELEASE_DONE)
 			return charge;
-		goto recycle_root;
+		return charge + io_opaque_backing_recycle(store, backing);
 	}
 
 	spin_lock(&store->transient_lock);
-	/* Corrupt pin accounting must not borrow into the mode bits or owner count. */
-	if (WARN_ON_ONCE(!io_opaque_release_pins(backing))) {
-		spin_unlock(&store->transient_lock);
-		return charge;
-	}
-	handoff = backing->handoff;
-	if (released)
-		atomic64_or(IO_OPAQUE_RELEASE_DONE, &backing->release_state);
-	if (handoff && handoff->active) {
-		handoff->released += charge;
-		charge = 0;
-		if (!--handoff->pending) {
-			refcount_inc(&handoff->refs);
-			wake = handoff;
-		}
-	}
-	state = atomic64_dec_return(&backing->release_state);
-	recycle = !(state & IO_OPAQUE_RELEASE_PINS) && (state & IO_OPAQUE_RELEASE_DONE);
+	charge = io_opaque_backing_done_locked(store, backing, released,
+					       &wake, &handoff, &recycle);
 	spin_unlock(&store->transient_lock);
 	if (wake) {
 		wake_up_all(&wake->wait);
@@ -1170,12 +1202,7 @@ static u64 io_opaque_backing_done(struct io_opaque_store *store,
 	if (!recycle)
 		return charge;
 	io_opaque_handoff_put(store, handoff);
-recycle_root:
-	if (store->chunk_pool) {
-		io_opaque_chunk_recycle(store, chunk);
-		return charge;
-	}
-	return charge + io_opaque_block_put(chunk->block, 1);
+	return charge + io_opaque_backing_recycle(store, backing);
 }
 
 static u64 io_opaque_extent_release(struct io_opaque_store *store, struct io_opaque_extent *extent)
@@ -1211,6 +1238,32 @@ static u64 io_opaque_extent_release(struct io_opaque_store *store, struct io_opa
 		charge += io_opaque_block_put(own, 1);
 	if (!refcount_dec_not_one(&backing->refs)) {
 		if (atomic64_read(&backing->release_state) & IO_OPAQUE_RELEASE_SERIALIZED) {
+			if (backing->gc_released && backing->ref != IO_OPAQUE_REF_PENDING) {
+				struct io_opaque_handoff *wake = NULL, *handoff = NULL;
+				u64 memcg_charge, done_charge;
+				bool recycle;
+
+				spin_lock(&store->transient_lock);
+				last = refcount_dec_and_test(&backing->refs);
+				memcg_charge = (last && backing->accounted) ?
+					       backing->charge : 0;
+				done_charge = io_opaque_backing_done_locked(store, backing, last,
+									    &wake, &handoff,
+									    &recycle);
+				spin_unlock(&store->transient_lock);
+				if (memcg_charge)
+					io_opaque_memcg_uncharge(store, memcg_charge);
+				if (wake) {
+					wake_up_all(&wake->wait);
+					io_opaque_handoff_put(store, wake);
+				}
+				charge += done_charge;
+				if (recycle) {
+					io_opaque_handoff_put(store, handoff);
+					charge += io_opaque_backing_recycle(store, backing);
+				}
+				return charge;
+			}
 			spin_lock(&store->transient_lock);
 			last = refcount_dec_and_test(&backing->refs);
 			spin_unlock(&store->transient_lock);
@@ -1742,6 +1795,24 @@ static void io_opaque_data_prepare(struct io_opaque_store *store,
 		return;
 	}
 	if (data->extent_indexed) {
+		if (!undo && store->maio) {
+			u64 bits = IO_OPAQUE_RELEASE_SERIALIZED |
+				   (gc ? IO_OPAQUE_RELEASE_GC : 0);
+
+			spin_lock(&store->transient_lock);
+			for (extent = io_opaque_data_first(data); extent;
+			     extent = io_opaque_data_next(data, extent)) {
+				struct io_opaque_backing *backing = extent->backing;
+
+				if ((atomic64_read(&backing->release_state) & bits) != bits)
+					atomic64_or(bits, &backing->release_state);
+				atomic64_inc(&backing->release_state);
+				if (backing->handoff && backing->handoff->active)
+					backing->handoff->pending++;
+			}
+			spin_unlock(&store->transient_lock);
+			return;
+		}
 		for (extent = io_opaque_data_first(data); extent;
 		     extent = io_opaque_data_next(data, extent))
 			io_opaque_data_prepare_extent(store, extent, undo, gc);
@@ -1801,15 +1872,26 @@ recycle_version:
 	return charge;
 }
 
+u64 io_opaque_gc_finish_data_charge(struct io_opaque_store *store,
+				    struct io_opaque_data *data)
+{
+	io_opaque_data_prepare(store, data, false, data->gc_damaged);
+	return io_opaque_data_destroy_prepared(store, data, data->gc_damaged);
+}
+
+void io_opaque_gc_flush_budget(struct io_opaque_store *store, u64 charge)
+{
+	if (charge)
+		io_opaque_uncharge_quiet(store, charge);
+	io_opaque_wake_budget_all(store);
+}
+
 void io_opaque_gc_finish_data(struct io_opaque_store *store, struct io_opaque_data *data)
 {
 	u64 charge;
 
-	io_opaque_data_prepare(store, data, false, data->gc_damaged);
-	charge = io_opaque_data_destroy_prepared(store, data, data->gc_damaged);
-	if (charge)
-		io_opaque_uncharge_quiet(store, charge);
-	io_opaque_wake_budget_all(store);
+	charge = io_opaque_gc_finish_data_charge(store, data);
+	io_opaque_gc_flush_budget(store, charge);
 }
 
 static u64 io_opaque_data_release(struct io_opaque_store *store,

@@ -359,9 +359,19 @@ void io_zcrx_kmem_park_slot(struct page_pool *pp, struct io_zcrx_area *area,
 			    u32 idx);
 int io_zcrx_maio_gc_quarantine_begin(struct io_zcrx_ifq *ifq,
 				     struct page *page, struct io_zcrx_gc_token *token);
+void io_zcrx_maio_gc_quarantine_begin_batch(struct io_zcrx_ifq *ifq,
+					    const u32 *slots,
+					    struct io_zcrx_gc_token **tokens,
+					    int *rets, u32 nr);
 int io_zcrx_maio_gc_quarantine_end(struct io_zcrx_gc_token *token);
+void io_zcrx_maio_gc_quarantine_end_batch(struct io_zcrx_ifq *ifq,
+					  struct io_zcrx_gc_token **tokens,
+					  int *rets, u32 nr);
 int io_zcrx_maio_gc_quarantine_abort(struct io_zcrx_gc_token *token);
 int io_zcrx_maio_gc_complete(struct io_zcrx_gc_token *token);
+void io_zcrx_maio_gc_complete_batch(struct io_zcrx_ifq *ifq,
+				    struct io_zcrx_gc_token **tokens,
+				    bool *completed, u32 nr, bool reclaim);
 int io_zcrx_maio_gc_recycle_epoch(struct io_zcrx_ifq *ifq,
 				  struct page *page, u64 *epoch);
 void io_zcrx_maio_gc_reclaim(struct io_zcrx_ifq *ifq);

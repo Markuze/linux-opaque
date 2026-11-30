@@ -1184,6 +1184,200 @@ void io_zcrx_maio_gc_reclaim(struct io_zcrx_ifq *ifq)
 		io_zcrx_kmem_reclaim(area, IO_ZCRX_LIMBO_SCAN, IO_ZCRX_LIMBO_SCAN);
 }
 
+#define IO_ZCRX_GC_BATCH	64
+
+void io_zcrx_maio_gc_quarantine_begin_batch(struct io_zcrx_ifq *ifq,
+					    const u32 *slots,
+					    struct io_zcrx_gc_token **tokens,
+					    int *rets, u32 nr)
+{
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	struct io_zcrx_kmem *kmem = area->kmem;
+	u32 i, token_refs = 0;
+	bool closed;
+
+	if (!nr)
+		return;
+	zcrx_diag(maio_diag(kmem), GC_BEGIN, 0);
+	guard(spinlock_bh)(&ifq->alloc_lock);
+	zcrx_diag(maio_diag(kmem), GC_BEGIN_LOCK, 0);
+	closed = !zcrx_diag_read(maio_diag(kmem), GC_BEGIN_USERS_READ,
+				 refcount_read(&ifq->maio_users)) ||
+		 kmem->closed;
+	for (i = 0; i < nr; i++) {
+		struct io_zcrx_gc_token *token = tokens[i];
+		struct io_zcrx_gc_slot *slot;
+		u32 idx = slots[i];
+		u32 state;
+
+		if (!token || idx >= area->nia.num_niovs) {
+			rets[i] = -EINVAL;
+			continue;
+		}
+		if (token->ifq) {
+			rets[i] = -EBUSY;
+			continue;
+		}
+		state = zcrx_diag_read(maio_diag(kmem), GC_BEGIN_STATE_READ,
+				       READ_ONCE(kmem->state[idx]));
+		if (closed || state == IO_ZCRX_KSLOT_GONE) {
+			rets[i] = -ESHUTDOWN;
+			continue;
+		}
+		if (state == IO_ZCRX_KSLOT_RETURNING) {
+			rets[i] = -EAGAIN;
+			continue;
+		}
+		if (state != IO_ZCRX_KSLOT_OWNED && state != IO_ZCRX_KSLOT_LIMBO) {
+			rets[i] = -EINVAL;
+			continue;
+		}
+		slot = &kmem->gc_slots[idx];
+		if (slot->owner) {
+			rets[i] = -EBUSY;
+			continue;
+		}
+		if (zcrx_diag_read(maio_diag(kmem), GC_BEGIN_EPOCH_CHECK,
+				   atomic64_read(&slot->recycle_epoch)) == U64_MAX ||
+		    slot->claim_generation == U64_MAX) {
+			rets[i] = -EOVERFLOW;
+			continue;
+		}
+		if (state == IO_ZCRX_KSLOT_OWNED) {
+			u32 seen = zcrx_diag_cas(maio_diag(kmem), GC_BEGIN_CAS, cmpxchg,
+						 &kmem->state[idx], state,
+						 IO_ZCRX_KSLOT_RETURNING);
+
+			if (seen != state) {
+				rets[i] = seen == IO_ZCRX_KSLOT_RETURNING ?
+					  -EAGAIN : -EINVAL;
+				continue;
+			}
+		}
+		zcrx_diag_do(maio_diag(kmem), GC_TOKEN_PAGE_GET,
+			     get_page(area->mem.pages[idx]));
+		token->ifq = ifq;
+		token->slot = idx;
+		token->generation = zcrx_diag_read(maio_diag(kmem), GC_CLAIM_GENERATION,
+						   ++slot->claim_generation);
+		token->recycle_epoch = zcrx_diag_read(maio_diag(kmem), GC_BEGIN_EPOCH_TOKEN,
+						      atomic64_read(&slot->recycle_epoch));
+		zcrx_diag_do(maio_diag(kmem), GC_QUARANTINE_WRITE, slot->quarantined = true);
+		zcrx_diag_do(maio_diag(kmem), GC_CLAIM_WRITE, WRITE_ONCE(slot->owner, token));
+		if (state == IO_ZCRX_KSLOT_OWNED)
+			zcrx_diag_do(maio_diag(kmem), GC_BEGIN_PUBLISH,
+				     /* Quarantine and token precede allowing a provider return. */
+				     smp_store_release(&kmem->state[idx], state));
+		token_refs++;
+		rets[i] = 0;
+	}
+	if (token_refs)
+		zcrx_diag_do(zcrx_diag_ptr(ifq), GC_TOKEN_GET,
+			     refcount_add(token_refs, &ifq->refs));
+}
+
+void io_zcrx_maio_gc_quarantine_end_batch(struct io_zcrx_ifq *ifq,
+					  struct io_zcrx_gc_token **tokens,
+					  int *rets, u32 nr)
+{
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	struct io_zcrx_kmem *kmem = area->kmem;
+	struct page *pages[IO_ZCRX_GC_BATCH];
+	u32 off = 0;
+
+	while (off < nr) {
+		u32 chunk = min(nr - off, (u32)IO_ZCRX_GC_BATCH);
+		u32 i, nr_put = 0;
+		bool closed;
+
+		spin_lock_bh(&ifq->alloc_lock);
+		zcrx_diag(zcrx_diag_ptr(ifq), GC_FINISH_LOCK, 0);
+		closed = !zcrx_diag_read(maio_diag(kmem), GC_END_USERS_READ,
+					 refcount_read(&ifq->maio_users)) ||
+			 kmem->closed;
+		for (i = 0; i < chunk; i++) {
+			struct io_zcrx_gc_token *token = tokens[off + i];
+
+			if (!token || token->ifq != ifq ||
+			    !io_zcrx_gc_token_matches(area, token) ||
+			    !kmem->gc_slots[token->slot].quarantined) {
+				rets[off + i] = -EINVAL;
+				continue;
+			}
+			if (closed) {
+				rets[off + i] = -ESHUTDOWN;
+				continue;
+			}
+			if (zcrx_diag_read(maio_diag(kmem), GC_END_STATE_READ,
+					   READ_ONCE(kmem->state[token->slot])) !=
+			    IO_ZCRX_KSLOT_LIMBO) {
+				rets[off + i] = -EAGAIN;
+				continue;
+			}
+			pages[nr_put++] = area->mem.pages[token->slot];
+			kmem->gc_slots[token->slot].quarantined = false;
+			zcrx_diag(maio_diag(kmem), GC_FINISH_WRITE, 1);
+			rets[off + i] = 0;
+		}
+		zcrx_diag(maio_diag(kmem), GC_END_UNLOCK, 0);
+		spin_unlock_bh(&ifq->alloc_lock);
+
+		for (i = 0; i < nr_put; i++)
+			zcrx_diag_do(maio_diag(kmem), GC_END_PAGE_PUT, put_page(pages[i]));
+		off += chunk;
+	}
+}
+
+void io_zcrx_maio_gc_complete_batch(struct io_zcrx_ifq *ifq,
+				    struct io_zcrx_gc_token **tokens,
+				    bool *completed, u32 nr, bool reclaim)
+{
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	u32 i, puts = 0;
+	bool closed;
+
+	if (!nr && !reclaim)
+		return;
+	scoped_guard(spinlock_bh, &ifq->alloc_lock) {
+		if (reclaim) {
+			zcrx_diag(zcrx_diag_ptr(ifq), GC_RECLAIM_LOCK, 0);
+			zcrx_diag(zcrx_diag_ptr(ifq), GC_RECLAIM, 0);
+			if (!area->kmem->closed)
+				io_zcrx_kmem_reclaim(area, IO_ZCRX_LIMBO_SCAN,
+						     IO_ZCRX_LIMBO_SCAN);
+		}
+		zcrx_diag(zcrx_diag_ptr(ifq), GC_COMPLETE_LOCK, 0);
+		closed = !zcrx_diag_read(area_diag(area), GC_COMPLETE_USERS_READ,
+					 refcount_read(&ifq->maio_users)) ||
+			 area->kmem->closed;
+		for (i = 0; i < nr; i++) {
+			struct io_zcrx_gc_token *token = tokens[i];
+			struct io_zcrx_gc_slot *slot;
+
+			completed[i] = false;
+			if (closed || !token || token->ifq != ifq ||
+			    !io_zcrx_gc_token_matches(area, token))
+				continue;
+			slot = &area->kmem->gc_slots[token->slot];
+			if (!slot->quarantined &&
+			    zcrx_diag_read(zcrx_diag_ptr(ifq), GC_COMPLETE_EPOCH,
+					   atomic64_read(&slot->recycle_epoch)) >
+			    token->recycle_epoch) {
+				zcrx_diag_do(zcrx_diag_ptr(ifq), GC_COMPLETE_WRITE,
+					     WRITE_ONCE(slot->owner, NULL));
+				token->ifq = NULL;
+				completed[i] = true;
+				puts++;
+			}
+		}
+	}
+	if (puts) {
+		if (puts > 1)
+			WARN_ON_ONCE(refcount_sub_and_test(puts - 1, &ifq->refs));
+		io_put_zcrx_ifq(ifq);
+	}
+}
+
 /*
  * Map the area for DMA for the device of the first pool that maps DMA. A
  * later pool must use the same device. A page keeps its DMA address until

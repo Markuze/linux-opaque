@@ -30,7 +30,7 @@ static void io_opaque_return_schedule(struct io_opaque_registration *r)
 		return;
 	r->work_scheduled = true;
 	refcount_inc(&r->lifetime);
-	WARN_ON_ONCE(!queue_work(system_unbound_wq, &r->return_work));
+	WARN_ON_ONCE(!queue_work(system_dfl_wq, &r->return_work));
 }
 
 void io_opaque_return_init(struct io_opaque_registration *r,
