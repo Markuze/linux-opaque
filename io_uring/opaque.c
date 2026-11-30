@@ -4,6 +4,7 @@
 #include <linux/bvec.h>
 #include <linux/cred.h>
 #include <linux/file.h>
+#include <linux/folio_batch.h>
 #include <linux/highmem.h>
 #include <linux/io_uring/net.h>
 #include <linux/jump_label.h>
@@ -9217,15 +9218,23 @@ static void io_opaque_ubuf_pool_close(struct io_opaque_ubuf_pool *pool)
 
 static void io_opaque_ubuf_finish(struct io_opaque_ubuf *u)
 {
+	struct folio_batch fbatch;
 	unsigned int i;
 
+	folio_batch_init(&fbatch);
 	for (i = 0; i < u->nr; i++) {
-		if (u->maio_mask & BIT(i))
+		if (u->maio_mask & BIT(i)) {
 			io_zcrx_maio_page_put(u->pool->maio,
 					      folio_page(u->folio[i], 0));
-		else
-			folio_put(u->folio[i]);
+			continue;
+		}
+		if (!folio_batch_add(&fbatch, u->folio[i]))
+			folios_put(&fbatch);
 	}
+	if (fbatch.nr == 1)
+		folio_put(fbatch.folios[0]);
+	else if (fbatch.nr > 1)
+		folios_put(&fbatch);
 	if (u->pool && u->pool->fixed) {
 		struct io_opaque_ubuf_pool *pool = u->pool;
 		u32 index = u - pool->records;
