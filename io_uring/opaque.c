@@ -9330,6 +9330,8 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 		flags = uarg->flags;
 		maio_refs = mub->maio_refs;
 	}
+	if (maio_refs && skb_shinfo(skb)->nr_frags && !skb_zcopy_managed(skb))
+		return -EEXIST;
 	if (cur) {
 		struct io_opaque_ubuf *cu;
 
@@ -9339,8 +9341,6 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 			return -EEXIST;
 		cu = container_of(cur, struct io_opaque_ubuf, uarg);
 		if (maio_refs && (!cu->pool || cu->pool != pool))
-			return -EEXIST;
-		if (maio_refs && skb_shinfo(skb)->nr_frags && !skb_zcopy_managed(skb))
 			return -EEXIST;
 		return 0;
 	}
@@ -10035,7 +10035,8 @@ again:
 			};
 			mub.pool = READ_ONCE(store->ubuf_pool);
 			mub.exhausted = false;
-			maio_refs = mub.pool && mub.pool->maio && io_opaque_send_maio_refs(op);
+			maio_refs = !op->suffix_length && mub.pool && mub.pool->maio &&
+				    io_opaque_send_maio_refs(op);
 			mub.maio_refs = maio_refs;
 			if (!maio_refs)
 				io_opaque_send_mark_sent(op);
