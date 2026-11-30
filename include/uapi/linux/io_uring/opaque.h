@@ -175,7 +175,13 @@ enum io_uring_opaque_op {
 #define IORING_OPAQUE_DATAGRAM_SIZE 32U
 struct io_uring_opaque_datagram {
 	__u32 size;
-	__u32 reserved;
+	union {
+		__u32 reserved;
+		struct {
+			__u16 gso_size;
+			__u16 __reserved_hi;
+		};
+	};
 	__be32 peer_addr;
 	__be32 local_addr;
 	__be16 peer_port;

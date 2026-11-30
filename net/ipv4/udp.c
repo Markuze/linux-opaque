@@ -1345,7 +1345,7 @@ static int __udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len,
 	}
 
 	ipcm_init_sk(&ipc, inet);
-	ipc.gso_size = one ? 0 : READ_ONCE(up->gso_size);
+	ipc.gso_size = READ_ONCE(up->gso_size);
 
 	if (msg->msg_controllen) {
 		err = udp_cmsg_send(sk, msg, &ipc.gso_size);
@@ -1562,7 +1562,7 @@ int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 }
 EXPORT_SYMBOL(udp_sendmsg);
 
-/* Independent uncorked datagram: never append to socket cork state or GSO. */
+/* Independent uncorked datagram: never append to socket cork state. */
 int udp_sendmsg_one_named(struct sock *sk, struct msghdr *msg, size_t len, bool *copied)
 {
 	int ret;
@@ -2108,7 +2108,7 @@ again:
 	spin_unlock_bh(&queue->lock);
 	if (!skb)
 		return -EAGAIN;
-	if (skb_is_gso(skb))
+	if (skb_is_gso(skb) && !(skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4))
 		ret = -EOPNOTSUPP;
 	else if (!skb_frags_readable(skb))
 		ret = -EIO;

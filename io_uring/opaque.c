@@ -5674,8 +5674,7 @@ static int io_opaque_attach(struct io_opaque_req *op)
 		goto unlock;
 	}
 	if (sock->sk->sk_rx_owner || sock->sk->sk_prot != sock->sk->sk_prot_creator ||
-	    (datagram ? (udp_test_bit(GRO_ENABLED, sock->sk) ||
-			udp_test_bit(ZCRX_MAPPED, sock->sk) ||
+	    (datagram ? (udp_test_bit(ZCRX_MAPPED, sock->sk) ||
 			udp_sk(sock->sk)->encap_type || store->maio) :
 			(tcp_sk(sock->sk)->repair || tcp_sk(sock->sk)->urg_data))) {
 		ret = -EBUSY;
@@ -6874,6 +6873,9 @@ static int io_opaque_datagram_build(struct sk_buff *skb, void *arg)
 	int peer_len __maybe_unused = sizeof(peer);
 	struct io_uring_opaque_datagram meta = {
 		.size = sizeof(meta),
+		.gso_size = (skb_is_gso(skb) &&
+			     (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4)) ?
+			    skb_shinfo(skb)->gso_size : 0,
 		.peer_addr = ip_hdr(skb)->saddr,
 		.local_addr = ip_hdr(skb)->daddr,
 		.peer_port = udp_hdr(skb)->source,
@@ -6928,7 +6930,7 @@ static int io_opaque_datagram_recv(struct io_opaque_req *op)
 	old = set_active_memcg(op->store->memcg);
 	lock_sock(sock->sk);
 	if (sock->sk->sk_prot != sock->sk->sk_prot_creator ||
-	    udp_test_bit(GRO_ENABLED, sock->sk) || udp_sk(sock->sk)->encap_type)
+	    udp_sk(sock->sk)->encap_type)
 		ret = -EOPNOTSUPP;
 	else
 		ret = udp_read_owned_named(sock->sk, &stream->owner,

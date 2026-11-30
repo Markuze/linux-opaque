@@ -14,10 +14,11 @@
 
 /* One-shot IPv4 UDP into MAIO; incompatible with multishot receive. */
 #define IORING_ZCRX_RECV_DGRAM	(1U << 15)
-#define IORING_ZCRX_DGRAM_MAX_RANGES 32
+#define IORING_ZCRX_DGRAM_MAX_RANGES 64
 #define IORING_ZCRX_DGRAM_END	(1U << 0)
 #define IORING_ZCRX_DGRAM_COPIED	(1U << 1)
 #define IORING_ZCRX_DGRAM_IN_PLACE (1U << 2)
+#define IORING_ZCRX_DGRAM_GSO	(1U << 3)
 #define IORING_ZCRX_RANGE_COPIED	(1U << 0)
 
 struct io_uring_zcrx_dgram_range {
@@ -35,7 +36,13 @@ struct io_uring_zcrx_dgram_range {
  */
 struct io_uring_zcrx_dgram {
 	__u32 size;
-	__u32 reserved0;
+	union {
+		__u32 reserved0;
+		struct {
+			__u16 gso_size;
+			__u16 __reserved1;
+		};
+	};
 	__u32 flags;
 	__u32 len;
 	__u32 nr_ranges;

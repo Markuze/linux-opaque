@@ -2585,13 +2585,18 @@ static int io_zcrx_udp_stage(struct io_zcrx_ifq *ifq, struct sk_buff *skb,
 	struct sockaddr_in *local = (struct sockaddr_in *)&udp->desc.local;
 	int ret;
 
-	if (skb_is_gso(skb) || skb->len > IO_ZCRX_UDP_MAX_LEN)
+	if ((skb_is_gso(skb) && !(skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4)) ||
+	    skb->len > IO_ZCRX_UDP_MAX_LEN)
 		return -EOPNOTSUPP;
 	if (skb->len > (limit ? limit : IO_ZCRX_UDP_MAX_LEN))
 		return -EMSGSIZE;
 	udp->desc.size = sizeof(udp->desc);
 	udp->desc.reserved0 = 0;
 	udp->desc.flags = IORING_ZCRX_DGRAM_END;
+	if (skb_is_gso(skb)) {
+		udp->desc.gso_size = skb_shinfo(skb)->gso_size;
+		udp->desc.flags |= IORING_ZCRX_DGRAM_GSO;
+	}
 	udp->desc.len = skb->len;
 	udp->desc.peer_len = sizeof(*peer);
 	peer->sin_family = AF_INET;
@@ -2720,8 +2725,7 @@ static int io_zcrx_udp_recv_pinned(struct io_kiocb *req, struct io_zcrx_ifq *ifq
 		return -EINVAL;
 	lock_sock(sk);
 	if (READ_ONCE(sk->sk_prot) != &udp_prot || sock_rx_owned(sk) ||
-	    READ_ONCE(sk->sk_user_data) || udp_sk(sk)->encap_type ||
-	    udp_test_bit(GRO_ENABLED, sk)) {
+	    READ_ONCE(sk->sk_user_data) || udp_sk(sk)->encap_type) {
 		ret = -EOPNOTSUPP;
 		goto unlock;
 	}
@@ -2747,7 +2751,7 @@ retry:
 		io_zcrx_udp_drop(ifq, sk, skb, IO_ZCRX_UDP_UNSUPPORTED);
 		goto next;
 	}
-	if (skb_is_gso(skb)) {
+	if (skb_is_gso(skb) && !(skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4)) {
 		io_zcrx_udp_drop(ifq, sk, skb, IO_ZCRX_UDP_GSO);
 		goto next;
 	}
