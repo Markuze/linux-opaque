@@ -3142,6 +3142,8 @@ struct io_opaque_store *io_opaque_rx_store_alloc(struct io_ring_ctx *ctx,
 	store->config.hard_limit = hard_limit;
 	store->config.max_object_size = max_object_size;
 	store->config.flags = mapped ? IORING_OPAQUE_CFG_MAIO : 0;
+	if (mapped)
+		store->send_ubuf_flags = SKBFL_SHARED_FRAG;
 	store->memcg = io_opaque_registrant_memcg();
 	store->user = ctx->user ? get_uid(ctx->user) : NULL;
 	store->mm = ctx->mm_account;
@@ -7247,6 +7249,10 @@ void io_opaque_send_cleanup(struct io_kiocb *req)
 	if (!op)
 		return;
 	store = op->store;
+	if (store->rx) {
+		io_opaque_rx_cleanup(req);
+		return;
+	}
 	if (!list_empty(&op->cancel))
 		list_del_init(&op->cancel);
 	if (!list_empty(&op->wait)) {
@@ -7271,7 +7277,7 @@ void io_opaque_fail(struct io_kiocb *req)
 {
 	struct io_opaque_req *op = req->async_data;
 
-	if (op && op->store->rx) {
+	if (op && op->store->rx && req->opcode != IORING_OP_OPAQUE_OBJ_SEND) {
 		io_opaque_rx_poll_finish(req, req->cqe.res);
 		return;
 	}
@@ -7280,6 +7286,10 @@ void io_opaque_fail(struct io_kiocb *req)
 			req->cqe.res = op->progress;
 		if (op->consumed)
 			req->cqe.flags |= IORING_CQE_F_OPAQUE_CONSUMED;
+		if (op->store->rx) {
+			req->big_cqe.extra1 = 0;
+			req->big_cqe.extra2 = 0;
+		}
 	}
 }
 
@@ -8224,7 +8234,7 @@ int io_opaque_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	if (!store)
 		return -ENXIO;
 	if (store->rx)
-		return -EOPNOTSUPP;
+		return io_opaque_rx_send_prep(req, sqe, store);
 	if ((send_flags & ~(IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR |
 			    IORING_OPAQUE_SEND_DATAGRAM)) ||
 	    ((send_flags & IORING_OPAQUE_SEND_LAST) && (req->flags & REQ_F_CQE_SKIP)) ||
@@ -9362,7 +9372,7 @@ static bool io_opaque_send_splices(const struct io_opaque_req *op)
  * in flight: that call goes on with the proto it began with, and the next one
  * takes the new, here the next part of the frame, which asks again.
  */
-static bool io_opaque_send_direct(const struct sock *sk)
+bool io_opaque_send_direct(const struct sock *sk)
 {
 	const struct proto *prot;
 	u16 port;
@@ -9370,6 +9380,40 @@ static bool io_opaque_send_direct(const struct sock *sk)
 	/* Written when the socket binds or connects; a stale zero only spoils a hint. */
 	port = data_race(inet_sk(sk)->inet_num);
 	return prot->sendmsg == tcp_sendmsg && prot == sk->sk_prot_creator && port;
+}
+
+int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
+			    struct msghdr *msg, bool zero_copy)
+{
+	struct io_opaque_msg_ubuf mub;
+	int ret;
+
+	if (zero_copy && io_opaque_sends_managed(sk)) {
+		mub.uarg = (struct ubuf_info) {
+			.type = UBUF_TYPE_IO_OPAQUE_MSG,
+			.flags = io_opaque_send_ubuf_flags(store),
+		};
+		mub.pool = READ_ONCE(store->ubuf_pool);
+		mub.exhausted = false;
+		msg->msg_flags |= MSG_ZEROCOPY;
+		msg->msg_ubuf = &mub.uarg;
+		msg->sg_from_iter = io_opaque_sg_from_iter;
+		ret = tcp_sendmsg_locked(sk, msg, iov_iter_count(&msg->msg_iter));
+		if (ret == -ENOMEM && mub.exhausted) {
+			msg->msg_flags &= ~MSG_ZEROCOPY;
+			msg->msg_flags |= MSG_SPLICE_PAGES;
+			msg->msg_ubuf = NULL;
+			msg->sg_from_iter = NULL;
+			ret = tcp_sendmsg_locked(sk, msg, iov_iter_count(&msg->msg_iter));
+		}
+	} else {
+		if (zero_copy)
+			msg->msg_flags |= MSG_SPLICE_PAGES;
+		ret = tcp_sendmsg_locked(sk, msg, iov_iter_count(&msg->msg_iter));
+	}
+	if (trace_sock_send_length_enabled())
+		trace_sock_send_length(sk, ret, 0);
+	return ret;
 }
 
 /*
@@ -9612,6 +9656,8 @@ int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 	bool joined = false;
 	int ret, sec = 0;
 
+	if (op->store->rx)
+		return io_opaque_rx_send(req, issue_flags);
 	if (op->send_flags & IORING_OPAQUE_SEND_DATAGRAM)
 		return io_opaque_datagram_send(req, issue_flags);
 

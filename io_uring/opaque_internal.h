@@ -1200,5 +1200,8 @@ void io_opaque_compact_work(struct work_struct *work);
 int io_opaque_compact_start(struct io_opaque_req *op);
 int io_opaque_set_policy(struct io_opaque_req *op);
 struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_fixed(u32 nr);
+bool io_opaque_send_direct(const struct sock *sk);
+int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
+			    struct msghdr *msg, bool zero_copy);
 
 #endif

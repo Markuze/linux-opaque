@@ -5,9 +5,11 @@
 #include <linux/memcontrol.h>
 #include <linux/nospec.h>
 #include <linux/preempt.h>
+#include <linux/security.h>
 #include <linux/skbuff.h>
 #include <linux/uaccess.h>
 #include <net/page_pool/helpers.h>
+#include <net/rps.h>
 #include <net/tcp.h>
 
 #include "cancel.h"
@@ -25,6 +27,7 @@
 #define IO_OPAQUE_RX_REQUESTS	1024U
 #define IO_OPAQUE_RX_METADATA_MAX SZ_64M
 #define IO_OPAQUE_RX_HARD_MAX	SZ_1G
+#define IO_OPAQUE_RX_SEND_BVECS	28U
 
 #if IS_ENABLED(CONFIG_IO_URING_OPAQUE_RX_COPY_DIAG)
 static void io_opaque_rx_copy_diag_add(struct io_opaque_rx *d, u64 *value, u32 bytes)
@@ -1212,6 +1215,8 @@ int io_opaque_rx_setup(struct io_ring_ctx *ctx, struct io_opaque_store *store,
 	INIT_LIST_HEAD(&d->free_extents);
 	INIT_LIST_HEAD(&d->free_commands);
 	INIT_LIST_HEAD(&d->free_receivers);
+	INIT_LIST_HEAD(&d->tx_heads);
+	INIT_LIST_HEAD(&d->tx_waiters);
 	if (mapped) {
 		struct io_zcrx_area *area;
 
@@ -1655,9 +1660,70 @@ static void io_opaque_rx_close_stream(struct io_opaque_rx_stream *s)
 	}
 }
 
+static struct sock *io_opaque_rx_cmd_sk(struct io_opaque_rx_cmd *cmd)
+{
+	struct socket *sock = cmd->op.req->file ? sock_from_file(cmd->op.req->file) : NULL;
+
+	return sock ? sock->sk : NULL;
+}
+
+static struct io_opaque_rx_cmd *io_opaque_rx_tx_head_for(struct io_opaque_rx *d,
+							 struct sock *sk)
+{
+	struct io_opaque_rx_cmd *head;
+
+	list_for_each_entry(head, &d->tx_heads, tx_link)
+		if (io_opaque_rx_cmd_sk(head) == sk)
+			return head;
+	return NULL;
+}
+
+static void io_opaque_rx_tx_release(struct io_opaque_rx *d,
+				    struct io_opaque_rx_cmd *cmd,
+				    bool fail_followers)
+{
+	struct sock *sk = io_opaque_rx_cmd_sk(cmd);
+	struct io_opaque_rx_cmd *w, *next;
+
+	io_opaque_rx_owner(d);
+	if (!cmd->tx_head)
+		return;
+	cmd->tx_head = false;
+	list_del_init(&cmd->tx_link);
+	list_for_each_entry_safe(w, next, &d->tx_waiters, tx_link) {
+		if (io_opaque_rx_cmd_sk(w) != sk)
+			continue;
+		list_del_init(&w->tx_link);
+		list_del_init(&w->op.cancel);
+		if (fail_followers) {
+			w->op.canceled = true;
+		} else {
+			w->tx_head = true;
+			list_add_tail(&w->tx_link, &d->tx_heads);
+		}
+		w->op.req->io_task_work.func = io_req_task_submit;
+		io_opaque_rx_schedule(w->op.req);
+		if (!fail_followers)
+			break;
+	}
+}
+
+static void io_opaque_rx_tx_object_put(struct io_opaque_rx *d,
+				       struct io_opaque_rx_cmd *cmd)
+{
+	if (!cmd->tx_object)
+		return;
+	io_opaque_rx_object_put(d, cmd->tx_object);
+	cmd->tx_object = NULL;
+	d->freed_objects++;
+	if (!d->closing && !d->error)
+		io_opaque_rx_kick(d);
+}
+
 void io_opaque_rx_stop(struct io_opaque_store *store)
 {
 	struct io_opaque_rx *d = store->rx;
+	struct io_opaque_rx_cmd *w, *next;
 	u32 i;
 
 	io_opaque_rx_owner(d);
@@ -1672,6 +1738,15 @@ void io_opaque_rx_stop(struct io_opaque_store *store)
 	}
 	if (!d->ready)
 		return;
+	list_for_each_entry(w, &d->tx_heads, tx_link)
+		w->op.canceled = true;
+	list_for_each_entry_safe(w, next, &d->tx_waiters, tx_link) {
+		list_del_init(&w->tx_link);
+		list_del_init(&w->op.cancel);
+		w->op.canceled = true;
+		w->op.req->io_task_work.func = io_req_task_submit;
+		io_opaque_rx_schedule(w->op.req);
+	}
 	for (i = 0; i < d->config.max_arms; i++)
 		io_opaque_rx_close_stream(&d->streams[i]);
 	for (i = 0; i < d->config.max_live; i++)
@@ -1780,6 +1855,7 @@ int io_opaque_rx_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 	list_del(&cmd->free);
 	memset(cmd, 0, sizeof(*cmd));
 	INIT_LIST_HEAD(&cmd->ready);
+	INIT_LIST_HEAD(&cmd->tx_link);
 	INIT_LIST_HEAD(&cmd->op.cancel);
 	INIT_LIST_HEAD(&cmd->op.wait);
 	cmd->op.req = req;
@@ -1851,6 +1927,65 @@ int io_opaque_rx_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 	    (op == IORING_OPAQUE_STREAM_STAT &&
 	     cmd->op.length != sizeof(struct io_uring_opaque_stream_stat)))
 		return -EINVAL;
+	return 0;
+}
+
+int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
+			   struct io_opaque_store *store)
+{
+	struct io_opaque_rx *d = store->rx;
+	struct io_opaque_rx_cmd *cmd;
+	u16 send_flags = READ_ONCE(sqe->ioprio);
+	u32 msg_flags = READ_ONCE(sqe->msg_flags);
+	u64 addr3 = READ_ONCE(sqe->addr3);
+	u64 handle = READ_ONCE(sqe->addr);
+	u64 offset = READ_ONCE(sqe->off);
+	u32 length = READ_ONCE(sqe->len);
+	u64 end;
+
+	if (d->ctx != req->ctx)
+		return -EXDEV;
+	io_opaque_rx_owner(d);
+	if (d->closing || d->error)
+		return d->error ?: -ESHUTDOWN;
+	if (send_flags & ~(IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR |
+			   IORING_OPAQUE_SEND_DATAGRAM))
+		return -EINVAL;
+	if (send_flags & (IORING_OPAQUE_SEND_VECTOR | IORING_OPAQUE_SEND_DATAGRAM))
+		return -EOPNOTSUPP;
+	if (addr3)
+		return -EOPNOTSUPP;
+	if (READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
+	    (msg_flags & ~(MSG_MORE | MSG_DONTWAIT)) ||
+	    (req->flags & (REQ_F_CQE_SKIP | REQ_F_FORCE_ASYNC)))
+		return -EINVAL;
+	if (!length || length > INT_MAX)
+		return -EINVAL;
+	if (check_add_overflow(offset, (u64)length, &end))
+		return -EOVERFLOW;
+	if (list_empty(&d->free_commands))
+		return -ENOMEM;
+	cmd = list_first_entry(&d->free_commands, struct io_opaque_rx_cmd, free);
+	list_del(&cmd->free);
+	memset(cmd, 0, sizeof(*cmd));
+	INIT_LIST_HEAD(&cmd->ready);
+	INIT_LIST_HEAD(&cmd->tx_link);
+	INIT_LIST_HEAD(&cmd->op.cancel);
+	INIT_LIST_HEAD(&cmd->op.wait);
+	cmd->op.req = req;
+	cmd->op.store = store;
+	cmd->op.op = U16_MAX;
+	cmd->op.send_flags = send_flags;
+	cmd->op.msg_flags = msg_flags;
+	cmd->op.handle = handle;
+	cmd->op.offset = offset;
+	cmd->op.length = length;
+	cmd->op.total_length = length;
+	if (msg_flags & MSG_DONTWAIT)
+		req->flags |= REQ_F_NOWAIT;
+	d->active_commands++;
+	req->async_data = &cmd->op;
+	req->flags |= REQ_F_ASYNC_DATA | REQ_F_NEED_CLEANUP;
 	return 0;
 }
 
@@ -2569,6 +2704,155 @@ complete:
 	return IOU_COMPLETE;
 }
 
+int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
+{
+	struct io_opaque_rx_cmd *cmd = req->async_data;
+	struct io_opaque_rx *d = cmd->op.store->rx;
+	struct socket *sock = sock_from_file(req->file);
+	struct bio_vec bv[IO_OPAQUE_RX_SEND_BVECS];
+	struct io_opaque_rx_object *object;
+	struct io_opaque_rx_extent *extent;
+	struct msghdr msg = {};
+	struct sock *sk;
+	u64 off, position = 0;
+	u32 remaining, done = 0, nr = 0;
+	bool zero_copy = true;
+	int ret;
+
+	/* Exclusive RX state is owner-local; never enter from io-wq. */
+	if (issue_flags & (IO_URING_F_IOWQ | IO_URING_F_UNLOCKED))
+		return -EOPNOTSUPP;
+	if (d->ctx != req->ctx)
+		return -EXDEV;
+	io_opaque_rx_owner(d);
+	if (test_bit(IO_CHECK_CQ_DROPPED_BIT, &d->ctx->check_cq))
+		io_opaque_rx_cq_loss(d);
+	if (cmd->op.canceled || d->closing || d->error) {
+		ret = d->error ?: (d->closing ? -ESHUTDOWN : -ECANCELED);
+		goto finish;
+	}
+	if (!sock || sock->type != SOCK_STREAM || sock->sk->sk_protocol != IPPROTO_TCP) {
+		ret = -EOPNOTSUPP;
+		goto finish;
+	}
+	sk = sock->sk;
+	if (!cmd->tx_head && !list_empty(&d->tx_heads) &&
+	    io_opaque_rx_tx_head_for(d, sk)) {
+		list_add_tail(&cmd->tx_link, &d->tx_waiters);
+		list_add_tail(&cmd->op.cancel, &req->ctx->opaque_waits);
+		return IOU_ISSUE_SKIP_COMPLETE;
+	}
+	object = cmd->tx_object ?: io_opaque_rx_lookup(d, cmd->op.handle);
+	if (!object) {
+		ret = -ESTALE;
+		goto finish;
+	}
+	if (cmd->op.offset > object->length ||
+	    cmd->op.length > object->length - cmd->op.offset) {
+		ret = -ERANGE;
+		goto finish;
+	}
+	off = cmd->op.offset + cmd->op.progress;
+	remaining = cmd->op.total_length - cmd->op.progress;
+	list_for_each_entry(extent, &object->extents, link) {
+		u32 start, bytes;
+
+		if (off >= position + extent->length) {
+			position += extent->length;
+			continue;
+		}
+		if (nr == ARRAY_SIZE(bv)) {
+			ret = -EIO;
+			goto finish;
+		}
+		start = off - position;
+		bytes = min(remaining - done, extent->length - start);
+		if (extent->root->kind == IO_OPAQUE_RX_COPY)
+			zero_copy = false;
+		bvec_set_page(&bv[nr++], extent->root->page, bytes,
+			      extent->offset + start);
+		done += bytes;
+		off += bytes;
+		position += extent->length;
+		if (done == remaining)
+			break;
+	}
+	if (done != remaining || !nr) {
+		ret = -EIO;
+		goto finish;
+	}
+
+	msg.msg_flags = MSG_NOSIGNAL | cmd->op.msg_flags;
+	if (issue_flags & IO_URING_F_NONBLOCK)
+		msg.msg_flags |= MSG_DONTWAIT;
+	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, remaining);
+
+	if (io_opaque_send_direct(sk)) {
+		ret = security_socket_sendmsg(sock, &msg, remaining);
+		if (ret)
+			goto sent;
+		sock_rps_record_flow(sk);
+		lock_sock(sk);
+		if (io_opaque_send_direct(sk)) {
+			ret = io_opaque_tcp_send_bvec(d->store, sk, &msg, zero_copy);
+			release_sock(sk);
+			goto sent;
+		}
+		release_sock(sk);
+	}
+	if (zero_copy)
+		msg.msg_flags |= MSG_SPLICE_PAGES;
+	ret = sock_sendmsg(sock, &msg);
+
+sent:
+	if (ret > 0) {
+		if ((cmd->op.send_flags & IORING_OPAQUE_SEND_LAST) && !cmd->tx_object) {
+			object->published = false;
+			cmd->tx_object = object;
+			cmd->op.consumed = true;
+		}
+		cmd->op.progress += ret;
+		if (cmd->op.progress < cmd->op.total_length &&
+		    !(req->flags & REQ_F_NOWAIT)) {
+			if (!cmd->tx_head) {
+				cmd->tx_head = true;
+				list_add_tail(&cmd->tx_link, &d->tx_heads);
+			}
+			return -EAGAIN;
+		}
+	} else if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK) &&
+		   !(req->flags & REQ_F_NOWAIT)) {
+		if ((cmd->op.send_flags & IORING_OPAQUE_SEND_LAST) && !cmd->tx_object) {
+			object->published = false;
+			cmd->tx_object = object;
+			cmd->op.consumed = true;
+		}
+		if (!cmd->tx_head) {
+			cmd->tx_head = true;
+			list_add_tail(&cmd->tx_link, &d->tx_heads);
+		}
+		return -EAGAIN;
+	}
+
+finish:
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	if (ret < 0 || (cmd->op.progress && cmd->op.progress < cmd->op.total_length))
+		req_set_fail(req);
+	if (cmd->op.progress)
+		ret = cmd->op.progress;
+	io_opaque_rx_tx_release(d, cmd,
+				cmd->op.progress > 0 &&
+				cmd->op.progress < cmd->op.total_length);
+	io_opaque_rx_tx_object_put(d, cmd);
+	if (d->error && !d->closing)
+		io_opaque_rx_stop(d->store);
+	io_req_set_res32(req, ret,
+			 cmd->op.consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0,
+			 0, 0);
+	return IOU_COMPLETE;
+}
+
 static void io_opaque_rx_work(struct io_tw_req tw_req, io_tw_token_t tw)
 {
 	struct io_kiocb *req = tw_req.req;
@@ -2603,6 +2887,16 @@ bool io_opaque_rx_cancel(struct io_opaque_req *op)
 	struct io_opaque_rx *d = op->store->rx;
 
 	io_opaque_rx_owner(d);
+	if (op->req->opcode == IORING_OP_OPAQUE_OBJ_SEND) {
+		if (op->canceled || cmd->tx_head || list_empty(&cmd->tx_link))
+			return false;
+		op->canceled = true;
+		list_del_init(&cmd->tx_link);
+		list_del_init(&op->cancel);
+		op->req->io_task_work.func = io_req_task_submit;
+		io_opaque_rx_schedule(op->req);
+		return true;
+	}
 	if (op->op != IORING_OPAQUE_RECV_VECTOR || op->canceled || cmd->terminal ||
 	    !cmd->stream || cmd->stream->arm != cmd)
 		return false;
@@ -2656,6 +2950,13 @@ void io_opaque_rx_cleanup(struct io_kiocb *req)
 	WARN_ON_ONCE(cmd->queued || cmd->poll_armed);
 	if (cmd->stream && cmd->stream->arm == cmd)
 		io_opaque_rx_final(cmd, d->error ?: -ECANCELED, false);
+	if (cmd->tx_head)
+		io_opaque_rx_tx_release(d, cmd,
+					cmd->op.progress > 0 &&
+					cmd->op.progress < cmd->op.total_length);
+	else
+		list_del_init(&cmd->tx_link);
+	io_opaque_rx_tx_object_put(d, cmd);
 	list_del_init(&cmd->op.cancel);
 	list_add(&cmd->free, cmd->op.op == IORING_OPAQUE_RECV_VECTOR ?
 		 &d->free_receivers : &d->free_commands);

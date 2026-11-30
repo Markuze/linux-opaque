@@ -85,8 +85,10 @@ struct io_opaque_rx_cmd {
 	struct io_opaque_req op;
 	struct list_head free;
 	struct list_head ready;
+	struct list_head tx_link;
 	struct io_opaque_rx_stream *stream;
 	struct io_opaque_rx_object *builder;
+	struct io_opaque_rx_object *tx_object;
 	struct io_uring_opaque_recv_vector config;
 	u64 handles[IORING_OPAQUE_RX_VEC_MAX];
 	u64 generation;
@@ -104,6 +106,7 @@ struct io_opaque_rx_cmd {
 	bool queued;
 	bool poll_armed;
 	bool terminal;
+	bool tx_head;
 };
 
 struct io_opaque_rx_stream {
@@ -161,6 +164,8 @@ struct io_opaque_rx {
 	struct list_head free_extents;
 	struct list_head free_commands;
 	struct list_head free_receivers;
+	struct list_head tx_heads;
+	struct list_head tx_waiters;
 	u64 head;
 	u64 tail;
 	u64 metadata_bytes;
@@ -216,6 +221,9 @@ struct io_opaque_rx {
 int io_opaque_rx_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 		      struct io_opaque_store *store);
 int io_opaque_rx_issue(struct io_kiocb *req, unsigned int issue_flags);
+int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
+			   struct io_opaque_store *store);
+int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags);
 void io_opaque_rx_cleanup(struct io_kiocb *req);
 bool io_opaque_rx_cancel(struct io_opaque_req *op);
 __poll_t io_opaque_rx_poll_mask(struct io_kiocb *req);
@@ -256,6 +264,17 @@ static inline int io_opaque_rx_prep(struct io_kiocb *req, const struct io_uring_
 }
 
 static inline int io_opaque_rx_issue(struct io_kiocb *req, unsigned int issue_flags)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
+					 struct io_opaque_store *store)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 {
 	return -EOPNOTSUPP;
 }
