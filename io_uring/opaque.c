@@ -2138,7 +2138,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 {
 	struct io_opaque_extent *extent;
 	struct io_opaque_backing *previous = NULL;
-	bool mapped = true;
+	bool mapped = true, maio_pooled = true;
 	u32 nr = 0;
 
 	if (store->chunk_pool) {
@@ -2154,9 +2154,11 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 					return -EIO;
 				previous = extent->backing;
 				mapped &= extent->backing->area;
+				maio_pooled &= extent->backing->ref == IO_OPAQUE_REF_MAIO;
 			}
 			data->charge = charge;
 			data->mapped = data->nr && mapped;
+			data->maio_pooled = data->nr && maio_pooled;
 			return 0;
 		}
 		struct io_opaque_extent *next, *prev = NULL;
@@ -2188,6 +2190,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 				return -EIO;
 			previous = extent->backing;
 			mapped &= extent->backing->area;
+			maio_pooled &= extent->backing->ref == IO_OPAQUE_REF_MAIO;
 			nr++;
 			prior = node;
 			node = node->next;
@@ -2213,6 +2216,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 		data->extent_indexed = true;
 		data->nr = nr;
 		data->mapped = nr && mapped;
+		data->maio_pooled = nr && maio_pooled;
 		return 0;
 	}
 	data->charge = 0;
@@ -3189,8 +3193,13 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 		ret = io_opaque_tx_pool_init(store, version_count);
 	if (!ret) {
 		store->ubuf_pool = io_opaque_ubuf_pool_fixed(head_count);
-		if (!store->ubuf_pool)
+		if (!store->ubuf_pool) {
 			ret = -ENOMEM;
+		} else if (store->maio) {
+			store->ubuf_pool->maio = io_zcrx_maio_get(ctx, cfg.zcrx_id);
+			if (!store->ubuf_pool->maio)
+				ret = -ENXIO;
+		}
 	}
 	set_active_memcg(old);
 	if (ret) {
@@ -8203,6 +8212,38 @@ static int io_opaque_scalar_registered(struct io_opaque_req *op)
 	return ret;
 }
 
+static void io_opaque_send_mark_sent(struct io_opaque_req *op)
+{
+	if (!op->store->maio)
+		return;
+	if (op->send_flags & IORING_OPAQUE_SEND_VECTOR) {
+		u32 i;
+
+		for (i = 0; i < op->vec->pinned; i++)
+			WRITE_ONCE(op->vec->pin[i]->sent, true);
+	} else if (op->data) {
+		WRITE_ONCE(op->data->sent, true);
+	}
+}
+
+static bool io_opaque_send_maio_refs(const struct io_opaque_req *op)
+{
+	if (!op->store->maio)
+		return false;
+	if (op->send_flags & IORING_OPAQUE_SEND_VECTOR) {
+		u32 i;
+
+		if (!op->vec->pinned)
+			return false;
+		for (i = 0; i < op->vec->pinned; i++) {
+			if (!op->vec->pin[i]->maio_pooled)
+				return false;
+		}
+		return true;
+	}
+	return op->data && op->data->maio_pooled;
+}
+
 /* Pooled LAST admission pins under tables, validates outside it and
  * revalidates before detaching. Pins on failure belong to request cleanup,
  * since callers may own the socket and must not perform a final put there. */
@@ -8229,18 +8270,10 @@ static int io_opaque_send_acquire(struct io_opaque_req *op)
 	if (!ret && !(op->send_flags & IORING_OPAQUE_SEND_VECTOR) && op->length)
 		io_opaque_send_cursor(op);
 acquired:
-	/* Every pin refers to the admitted version, including LAST and duplicate
-	 * vector entries. The pins order this write before any final version put. */
-	if (!ret && op->store->maio) {
-		if (op->send_flags & IORING_OPAQUE_SEND_VECTOR) {
-			u32 i;
-
-			for (i = 0; i < op->vec->pinned; i++)
-				WRITE_ONCE(op->vec->pin[i]->sent, true);
-		} else if (op->data) {
-			WRITE_ONCE(op->data->sent, true);
-		}
-	}
+	/* Only fall back to opaque_gc eagerly if the ubuf pool cannot hold MAIO refs. */
+	if (!ret && op->store->maio &&
+	    (!op->store->ubuf_pool || !op->store->ubuf_pool->maio))
+		io_opaque_send_mark_sent(op);
 	return ret;
 }
 
@@ -9298,6 +9331,8 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 		cu = container_of(cur, struct io_opaque_ubuf, uarg);
 		if (maio_refs && (!cu->pool || cu->pool != pool))
 			return -EEXIST;
+		if (maio_refs && skb_shinfo(skb)->nr_frags && !skb_zcopy_managed(skb))
+			return -EEXIST;
 		return 0;
 	}
 	u = pool ? io_opaque_ubuf_pool_get(pool) : NULL;
@@ -9982,6 +10017,7 @@ again:
 		splice = io_opaque_send_splices(op);
 		if (splice && owned && io_opaque_sends_managed(sk)) {
 			const struct io_opaque_store *store = op->store;
+			bool maio_refs;
 
 			/* The ubuf_info is whole: its type, no count, and the store's flags. */
 			mub.uarg = (struct ubuf_info) {
@@ -9990,11 +10026,16 @@ again:
 			};
 			mub.pool = READ_ONCE(store->ubuf_pool);
 			mub.exhausted = false;
-			mub.maio_refs = false;
+			maio_refs = mub.pool && mub.pool->maio && io_opaque_send_maio_refs(op);
+			mub.maio_refs = maio_refs;
+			if (!maio_refs)
+				io_opaque_send_mark_sent(op);
 			msg.msg_flags |= MSG_ZEROCOPY;
 			msg.msg_ubuf = &mub.uarg;
-			msg.sg_from_iter = io_opaque_sg_from_iter;
+			msg.sg_from_iter = maio_refs ? io_opaque_sg_from_iter_maio :
+						       io_opaque_sg_from_iter;
 		} else if (splice) {
+			io_opaque_send_mark_sent(op);
 			msg.msg_flags |= MSG_SPLICE_PAGES;
 		}
 		if (op->suffix_length ||
@@ -10014,6 +10055,7 @@ again:
 		ret = tcp_sendmsg_locked(sk, &msg, iov_iter_count(&msg.msg_iter));
 		if (ret == -ENOMEM && body && msg.msg_ubuf == &mub.uarg && mub.exhausted) {
 			/* link_skb failed before consuming input: use ordinary page refs. */
+			io_opaque_send_mark_sent(op);
 			msg.msg_flags &= ~MSG_ZEROCOPY;
 			msg.msg_flags |= MSG_SPLICE_PAGES;
 			msg.msg_ubuf = NULL;

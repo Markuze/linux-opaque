@@ -352,6 +352,8 @@ struct io_opaque_data {
 	 * the area, so compaction skips these objects.
 	 */
 	bool mapped;
+	/* Every extent holds an IO_OPAQUE_REF_MAIO pool reference. */
+	bool maio_pooled;
 	/* Admission sets sent while holding a version pin; final put owns the rest. */
 	bool sent;
 	bool gc_enrolled;
