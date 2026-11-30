@@ -19,6 +19,7 @@
 #include <linux/dma-map-ops.h>
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
+#include <linux/rcupdate.h>
 #include <asm/shmparam.h>
 
 #include <net/page_pool/helpers.h>
@@ -854,6 +855,7 @@ static bool io_zcrx_slot_fast_publish(struct io_zcrx_area *area, u32 idx)
 		zcrx_diag(maio_diag(kmem), FAST_CONTEXT, 0);
 		return false;
 	}
+	rcu_read_lock();
 	if (irq) {
 		local_lock_nested_bh(&kmem->cpu->irq_lock);
 		zcrx_diag(maio_diag(kmem), FAST_IRQ_LOCK, 0);
@@ -897,7 +899,7 @@ static bool io_zcrx_slot_fast_publish(struct io_zcrx_area *area, u32 idx)
 	io_zcrx_cache_return(kmem, cache, idx);
 	published = true;
 finish:
-	/* End every reservation before queueing for alloc_lock or close repair. */
+	/* End every reservation before queueing for alloc_lock. */
 	zcrx_diag_do(maio_diag(kmem), FAST_SEQ_EVEN,
 		     atomic64_set_release(&cache->publish_seq, seq + 2));
 out:
@@ -910,6 +912,7 @@ out:
 		zcrx_diag(maio_diag(kmem), FAST_BH_ENABLE, 0);
 		local_bh_enable();
 	}
+	rcu_read_unlock();
 	return published;
 }
 
@@ -923,6 +926,7 @@ void io_zcrx_kmem_return_slot(struct io_zcrx_area *area, u32 idx)
 	struct io_zcrx_kmem *kmem = area->kmem;
 	struct page *page = area->mem.pages[idx];
 	bool release = false, reserved;
+
 	io_zcrx_slot_stat(IO_ZCRX_S_RETURN, 1);
 	zcrx_diag(maio_diag(kmem), RETURN, 1);
 	if (likely(!zcrx_diag_read(maio_diag(kmem), RETURN_CLOSED_READ, READ_ONCE(kmem->closed)) &&
@@ -932,23 +936,6 @@ void io_zcrx_kmem_return_slot(struct io_zcrx_area *area, u32 idx)
 		   io_zcrx_slot_fast_publish(area, idx))) {
 		io_zcrx_slot_stat(IO_ZCRX_S_QUIET, 1);
 		zcrx_diag(maio_diag(kmem), RETURN_FAST_QUIET, 1);
-		/* Paired with close's closed-store/barrier/state-claim. If close
-		 * missed RETURNING, at least this recheck must observe closed.
-		 * Do not access the page after publishing unless we win GONE.
-		 */
-		/* Pair with close's closed-store/barrier/state-claim. */
-		zcrx_diag_do(maio_diag(kmem), RETURN_BARRIER, smp_mb());
-		if (likely(!zcrx_diag_read(maio_diag(kmem), RETURN_CLOSE_RECHECK,
-					   READ_ONCE(kmem->closed))))
-			return;
-		scoped_guard(spinlock_bh, &area->ifq->alloc_lock) {
-			zcrx_diag(maio_diag(kmem), CLOSE_REPAIR_LOCK, 0);
-			release = zcrx_diag_cas(maio_diag(kmem), CLOSE_REPAIR_CAS, cmpxchg,
-						&kmem->state[idx], IO_ZCRX_KSLOT_FREE,
-						IO_ZCRX_KSLOT_GONE) == IO_ZCRX_KSLOT_FREE;
-		}
-		if (release)
-			zcrx_diag_do(maio_diag(kmem), CLOSE_REPAIR_PAGE_PUT, put_page(page));
 		return;
 	}
 
@@ -1022,9 +1009,15 @@ void io_zcrx_kmem_close(struct io_zcrx_area *area)
 	scoped_guard(spinlock_bh, &area->ifq->alloc_lock) {
 		zcrx_diag(maio_diag(kmem), CLOSE_LOCK, 0);
 		zcrx_diag_do(maio_diag(kmem), CLOSE_WRITE, WRITE_ONCE(kmem->closed, true));
-		/* Pair with fast return's publish/barrier/closed recheck. */
-		/* Pair with a fast return's publication and closed recheck. */
-		zcrx_diag_do(maio_diag(kmem), CLOSE_BARRIER, smp_mb());
+	}
+	/*
+	 * Wait for all in-flight RCU read-side io_zcrx_slot_fast_publish()
+	 * sections to complete before sweeping FREE slots. Any subsequent
+	 * fast return observes kmem->closed and falls back to alloc_lock.
+	 */
+	synchronize_rcu();
+
+	scoped_guard(spinlock_bh, &area->ifq->alloc_lock) {
 		for (i = 0; i < area->nia.num_niovs; i++)
 			if (zcrx_diag_cas(maio_diag(kmem), CLOSE_CAS, cmpxchg,
 					  &kmem->state[i], IO_ZCRX_KSLOT_FREE,
