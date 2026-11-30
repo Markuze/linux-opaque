@@ -379,12 +379,25 @@ static int io_opaque_rx_copy_reserve(struct io_opaque_rx_cmd *cmd, u32 nr)
 	return 0;
 }
 
+/*
+ * Per-object direct root budget: allow 1.5x page fragmentation slack (+1 for
+ * boundary misalignment) so jumbo-MTU frames spanning multiple 4 KiB RX
+ * buffers (e.g. 8948B across 3 pages = ~22-23 pages per 64 KiB) capture
+ * zero-copy instead of falling back to RX_COPY_BUDGET.
+ */
+static u32 io_opaque_rx_root_budget(u32 length)
+{
+	u32 dense = DIV_ROUND_UP(length, PAGE_SIZE);
+
+	return dense + (dense >> 1) + 1;
+}
+
 /* Reserve a full worst-case builder before taking any stream bytes. */
 static int io_opaque_rx_begin(struct io_opaque_rx_cmd *cmd)
 {
 	struct io_opaque_rx *d = cmd->op.store->rx;
 	struct io_opaque_rx_object *object;
-	u32 roots = DIV_ROUND_UP(cmd->op.length, PAGE_SIZE) + 1;
+	u32 roots = io_opaque_rx_root_budget(cmd->op.length);
 	int ret;
 
 	if (!cmd->builder && cmd->op.offset + cmd->op.progress > U64_MAX - cmd->op.length)
@@ -1021,7 +1034,7 @@ int io_opaque_rx_admit(struct io_opaque_rx_cmd *cmd)
 {
 	struct io_opaque_rx *d = cmd->op.store->rx;
 	struct io_opaque_rx_stream *s = cmd->stream;
-	u32 roots = DIV_ROUND_UP(cmd->op.length, PAGE_SIZE) + 1;
+	u32 roots = io_opaque_rx_root_budget(cmd->op.length);
 	u64 acknowledged;
 
 	io_opaque_rx_owner(d);
@@ -1186,7 +1199,7 @@ int io_opaque_rx_setup(struct io_ring_ctx *ctx, struct io_opaque_store *store,
 		return ret;
 	if (mapped != !!(store->config.flags & IORING_OPAQUE_CFG_MAIO))
 		return -EINVAL;
-	roots = DIV_ROUND_UP(config->max_object_size, PAGE_SIZE) + 1;
+	roots = io_opaque_rx_root_budget(config->max_object_size);
 	d = kzalloc_obj(*d, IO_OPAQUE_SETUP_GFP);
 	if (!d)
 		return -ENOMEM;
@@ -1260,8 +1273,8 @@ int io_opaque_rx_setup(struct io_ring_ctx *ctx, struct io_opaque_store *store,
 		bytes = fixed + (u64)d->nr_roots * per_root;
 	}
 	if (bytes > config->metadata_limit ||
-	    d->nr_roots < 2 * (DIV_ROUND_UP(config->max_object_size, PAGE_SIZE) + 1) ||
-	    d->nr_extents < 2 * (DIV_ROUND_UP(config->max_object_size, PAGE_SIZE) + 2))
+	    d->nr_roots < 2 * roots ||
+	    d->nr_extents < 2 * (roots + 1))
 		return -EMSGSIZE;
 	d->metadata_bytes = bytes;
 	/* Regions are also charged by core; retaining that extra charge is safe. */
@@ -2327,7 +2340,7 @@ static int io_opaque_rx_extents(struct io_opaque_rx_cmd *cmd,
 
 	if (!d->store->maio)
 		return -EOPNOTSUPP;
-	if (!object->nr || object->nr > DIV_ROUND_UP(d->config.max_object_size, PAGE_SIZE) + 2)
+	if (!object->nr || object->nr > io_opaque_rx_root_budget(d->config.max_object_size) + 1)
 		return -EIO;
 	list_for_each_entry(extent, &object->extents, link) {
 		if (nr++ == object->nr || !extent->length || extent->offset >= PAGE_SIZE ||

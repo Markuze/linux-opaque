@@ -355,6 +355,115 @@ static void rx_d5_diag_invalid(struct kunit *test)
 }
 #endif
 
+static void rx_d5_jumbo_budget(struct kunit *test)
+{
+	/* 834B tail + 7 * (4018 + 4096 + 834) + 2066B = 65536B across 23 distinct pages. */
+	static const u32 segs[23] = {
+		834,
+		4018, 4096, 834,
+		4018, 4096, 834,
+		4018, 4096, 834,
+		4018, 4096, 834,
+		4018, 4096, 834,
+		4018, 4096, 834,
+		4018, 4096, 834,
+		2066,
+	};
+	u32 budget = io_opaque_rx_root_budget(SZ_64K);
+	struct io_ring_ctx *ctx;
+	struct io_opaque_store *store;
+	struct io_opaque_rx *d;
+	struct io_opaque_rx_cmd *cmd;
+	struct io_opaque_rx_stream *stream;
+	struct io_opaque_rx_object *object;
+	struct io_opaque_rx_root *roots;
+	struct io_opaque_rx_extent *extents, *e, *next;
+	struct page **src_pages;
+	struct io_uring_opaque_rx_ack *ack;
+	struct io_uring_opaque_rx_status *status;
+	u32 i;
+	int ret;
+
+	KUNIT_ASSERT_GE(test, budget, 23U);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	store = kunit_kzalloc(test, sizeof(*store), GFP_KERNEL);
+	d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	cmd = kunit_kzalloc(test, sizeof(*cmd), GFP_KERNEL);
+	stream = kunit_kzalloc(test, sizeof(*stream), GFP_KERNEL);
+	object = kunit_kzalloc(test, sizeof(*object), GFP_KERNEL);
+	roots = kunit_kcalloc(test, budget, sizeof(*roots), GFP_KERNEL);
+	extents = kunit_kcalloc(test, budget + 1, sizeof(*extents), GFP_KERNEL);
+	src_pages = kunit_kcalloc(test, ARRAY_SIZE(segs), sizeof(*src_pages), GFP_KERNEL);
+	ack = kunit_kzalloc(test, sizeof(*ack), GFP_KERNEL);
+	status = kunit_kzalloc(test, sizeof(*status), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, ctx && store && d && cmd && stream && object &&
+			  roots && extents && src_pages && ack && status);
+
+	mutex_init(&ctx->uring_lock);
+	INIT_LIST_HEAD(&object->extents);
+	INIT_LIST_HEAD(&object->link);
+	INIT_LIST_HEAD(&d->free_roots);
+	INIT_LIST_HEAD(&d->free_extents);
+	INIT_LIST_HEAD(&cmd->ready);
+	store->rx = d;
+	d->ctx = ctx;
+	d->store = store;
+	d->ack = ack;
+	d->ring = (void *)status;
+	d->streams = stream;
+	d->config.max_arms = 1;
+	d->config.ring_entries = 1;
+	d->roots = roots;
+	d->nr_roots = budget;
+	d->roots_free = budget;
+	d->nr_extents = budget + 1;
+	d->extents_free = budget + 1;
+	d->roots_reserved = budget;
+	cmd->roots_reserved = budget;
+	d->extents_reserved = budget + 1;
+	cmd->extents_reserved = budget + 1;
+	cmd->op.store = store;
+	cmd->op.length = SZ_64K;
+	cmd->builder = object;
+	cmd->stream = stream;
+	cmd->record_reserved = true;
+	d->record_reservations = 1;
+	stream->domain = d;
+
+	for (i = 0; i < budget; i++)
+		list_add_tail(&roots[i].free, &d->free_roots);
+	for (i = 0; i < budget + 1; i++)
+		list_add_tail(&extents[i].link, &d->free_extents);
+	for (i = 0; i < ARRAY_SIZE(segs); i++) {
+		src_pages[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, src_pages[i]);
+	}
+
+	scoped_guard(mutex, &ctx->uring_lock) {
+		for (i = 0; i < ARRAY_SIZE(segs); i++) {
+			ret = io_opaque_rx_append(cmd, src_pages[i], 0, segs[i], false, false);
+			KUNIT_EXPECT_EQ(test, ret, (int)segs[i]);
+			if (ret != (int)segs[i])
+				break;
+		}
+		KUNIT_EXPECT_EQ(test, d->copied_bytes, 0ULL);
+		KUNIT_EXPECT_EQ(test, cmd->nr_ready, 1U);
+		KUNIT_EXPECT_EQ(test, object->length, (u32)SZ_64K);
+		KUNIT_EXPECT_EQ(test, object->nr, (u32)ARRAY_SIZE(segs));
+		list_for_each_entry_safe(e, next, &object->extents, link)
+			io_opaque_rx_extent_put(d, e);
+		list_del_init(&object->link);
+		if (cmd->record_reserved) {
+			cmd->record_reserved = false;
+			d->record_reservations--;
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(segs); i++)
+		put_page(src_pages[i]);
+	mutex_destroy(&ctx->uring_lock);
+}
+
 static struct kunit_case rx_d5_cases[] = {
 	KUNIT_CASE(rx_d5_head),
 	KUNIT_CASE(rx_d5_page_boundary),
@@ -367,6 +476,7 @@ static struct kunit_case rx_d5_cases[] = {
 #if IS_ENABLED(CONFIG_IO_URING_OPAQUE_RX_COPY_DIAG)
 	KUNIT_CASE(rx_d5_diag_invalid),
 #endif
+	KUNIT_CASE(rx_d5_jumbo_budget),
 	{}
 };
 
