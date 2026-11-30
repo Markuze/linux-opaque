@@ -9694,10 +9694,13 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 	if (issue_flags & IO_URING_F_NONBLOCK)
 		msg.msg_flags |= MSG_DONTWAIT;
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, op->length);
+	if (op->progress)
+		iov_iter_advance(&msg.msg_iter, op->progress);
 	io_ring_submit_unlock(req->ctx, issue_flags);
-	ret = io_opaque_send_security(sock, &msg, op);
+	ret = op->progress ? 0 : io_opaque_send_security(sock, &msg, op);
 	if (!ret) {
-		ret = udp_sendmsg_one_named(sock->sk, &msg, op->length, &copied);
+		ret = udp_sendmsg_one_named(sock->sk, &msg,
+					    op->length - op->progress, &copied);
 		if (trace_sock_send_length_enabled())
 			trace_sock_send_length(sock->sk, ret, 0);
 	}
@@ -9707,11 +9710,24 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 		io_ring_submit_unlock(req->ctx, issue_flags);
 		return -EAGAIN;
 	}
-	if (ret >= 0) {
-		if (WARN_ON_ONCE(ret != op->length))
-			ret = -EIO;
-		else if (copied)
+	if (ret > 0) {
+		if (copied)
 			io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+		op->progress += ret;
+		if (op->progress < op->length) {
+			if ((issue_flags & IO_URING_F_NONBLOCK) &&
+			    !(req->flags & REQ_F_NOWAIT)) {
+				io_ring_submit_unlock(req->ctx, issue_flags);
+				return -EAGAIN;
+			}
+			ret = op->progress;
+			req_set_fail(req);
+		} else {
+			ret = op->length;
+		}
+	} else if (ret == 0 && op->length) {
+		WARN_ON_ONCE(1);
+		ret = -EIO;
 	}
 finish:
 	if (ret == -ERESTARTSYS)

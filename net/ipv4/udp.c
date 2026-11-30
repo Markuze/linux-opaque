@@ -1268,6 +1268,116 @@ int udp_cmsg_send(struct sock *sk, struct msghdr *msg, u16 *gso_size)
 	return need_ip;
 }
 
+static size_t udp_gso_splice_chunk(const struct iov_iter *iter,
+				   unsigned int gso_size,
+				   unsigned int max_frags)
+{
+	const struct bio_vec *bv = iter->bvec;
+	size_t skip = iter->iov_offset;
+	size_t rem = iter->count;
+	size_t fit = 0;
+	unsigned int npages = 0;
+
+	while (rem) {
+		size_t seg = min_t(size_t, rem, gso_size);
+		size_t seg_rem = seg;
+		unsigned int seg_pages = 0;
+
+		while (seg_rem) {
+			unsigned int offs;
+			size_t part;
+
+			if (unlikely(!bv->bv_len)) {
+				bv++;
+				skip = 0;
+				continue;
+			}
+			offs = (bv->bv_offset + skip) % PAGE_SIZE;
+			part = min_t(size_t, bv->bv_len - skip, seg_rem);
+			seg_pages += DIV_ROUND_UP(offs + part, PAGE_SIZE);
+			seg_rem -= part;
+			skip += part;
+			if (skip == bv->bv_len) {
+				bv++;
+				skip = 0;
+			}
+		}
+		if (npages + seg_pages > max_frags)
+			break;
+		npages += seg_pages;
+		fit += seg;
+		rem -= seg;
+	}
+	return fit;
+}
+
+static int udp_sendmsg_gso_splice(struct sock *sk, struct flowi4 *fl4,
+				  struct msghdr *msg, size_t len,
+				  struct ipcm_cookie *ipc, struct rtable **rtp,
+				  bool *copied, unsigned int max_frags)
+{
+	struct rtable *rt = *rtp;
+	unsigned int fragsize, hlen;
+	size_t sent = 0, rem = len;
+	int err = 0;
+
+	fragsize = ip_sk_use_pmtu(sk) ?
+		   dst4_mtu(&rt->dst) : READ_ONCE(rt->dst.dev->mtu);
+	fragsize = min(fragsize, IP_MAX_MTU);
+	hlen = sizeof(struct iphdr) + (ipc->opt ? ipc->opt->opt.optlen : 0) +
+	       sizeof(struct udphdr);
+	if (hlen + ipc->gso_size > fragsize)
+		return -EMSGSIZE;
+	if (len > (size_t)ipc->gso_size * UDP_MAX_SEGMENTS || sk->sk_no_check_tx)
+		return -EINVAL;
+	if (dst_xfrm(&rt->dst))
+		return -EIO;
+
+	while (rem) {
+		struct msghdr sub_msg = *msg;
+		struct inet_cork cork;
+		struct rtable *slice_rt;
+		struct sk_buff *skb;
+		unsigned int slice_flags = msg->msg_flags;
+		size_t chunk;
+
+		chunk = udp_gso_splice_chunk(&msg->msg_iter, ipc->gso_size,
+					     max_frags);
+		if (!chunk) {
+			chunk = min_t(size_t, rem, ipc->gso_size);
+			slice_flags &= ~MSG_SPLICE_PAGES;
+			*copied = true;
+		}
+		iov_iter_truncate(&sub_msg.msg_iter, chunk);
+		if (chunk < rem) {
+			slice_rt = dst_rtable(dst_clone(&rt->dst));
+		} else {
+			slice_rt = rt;
+			*rtp = NULL;
+		}
+		skb = ip_make_skb(sk, fl4, ip_generic_getfrag, &sub_msg,
+				  chunk + sizeof(struct udphdr),
+				  sizeof(struct udphdr), ipc, &slice_rt,
+				  &cork, slice_flags);
+		if (IS_ERR_OR_NULL(skb)) {
+			ip_rt_put(slice_rt);
+			err = skb ? PTR_ERR(skb) : -EIO;
+			break;
+		}
+		err = udp_send_skb(skb, fl4, &cork);
+		if (err)
+			break;
+		iov_iter_advance(&msg->msg_iter, chunk);
+		sent += chunk;
+		rem -= chunk;
+	}
+	if (!err)
+		return len;
+	if (err == -EAGAIN && sent)
+		return sent;
+	return err;
+}
+
 static int __udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len,
 			 bool *copied)
 {
@@ -1477,11 +1587,31 @@ back_from_confirm:
 
 		if (copied) {
 			unsigned int max_frags = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+			bool over_frags = iov_iter_npages(&msg->msg_iter,
+							  max_frags + 1) > max_frags;
+
+			if (over_frags && (msg->msg_flags & MSG_SPLICE_PAGES) &&
+			    (rt->dst.dev->features & NETIF_F_SG) &&
+			    ipc.gso_size && len > ipc.gso_size &&
+			    iov_iter_is_bvec(&msg->msg_iter)) {
+				int ret;
+
+				ret = udp_sendmsg_gso_splice(sk, fl4, msg, len,
+							     &ipc, &rt, copied,
+							     max_frags);
+				if (ret >= 0) {
+					len = ret;
+					err = 0;
+				} else {
+					err = ret;
+				}
+				goto out;
+			}
 
 			/* Decide before sending: never retry a partially transmitted datagram. */
 			*copied = !(msg->msg_flags & MSG_SPLICE_PAGES) ||
 				!(rt->dst.dev->features & NETIF_F_SG) ||
-				iov_iter_npages(&msg->msg_iter, max_frags + 1) > max_frags;
+				over_frags;
 			if (*copied)
 				msg->msg_flags &= ~MSG_SPLICE_PAGES;
 		}
