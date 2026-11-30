@@ -1355,6 +1355,11 @@ int io_opaque_rx_setup(struct io_ring_ctx *ctx, struct io_opaque_store *store,
 		(mapped ? IORING_OPAQUE_RX_CAP_MAPPED_EXTENTS : IORING_OPAQUE_RX_CAP_NAMED);
 	ret = io_opaque_rx_index_range(d);
 	if (!ret) {
+		store->ubuf_pool = io_opaque_ubuf_pool_rx_create(ctx,
+								 mapped ? config->zcrx_id : 0,
+								 mapped);
+		if (!store->ubuf_pool)
+			return -ENOMEM;
 		for (i = 0; i < config->max_live; i++)
 			d->objects[i].generation = d->creation_epoch - 1;
 		for (i = 0; i < config->max_arms; i++)
@@ -2717,6 +2722,7 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 	u64 off, position = 0;
 	u32 remaining, done = 0, nr = 0;
 	bool zero_copy = true;
+	bool maio_refs = d->store->maio && d->store->ubuf_pool && d->store->ubuf_pool->maio;
 	int ret;
 
 	/* Exclusive RX state is owner-local; never enter from io-wq. */
@@ -2769,6 +2775,10 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 		bytes = min(remaining - done, extent->length - start);
 		if (extent->root->kind == IO_OPAQUE_RX_COPY)
 			zero_copy = false;
+		if (maio_refs &&
+		    extent->root->kind != IO_OPAQUE_RX_MAIO_POOL &&
+		    extent->root->kind != IO_OPAQUE_RX_MAIO_COPY)
+			maio_refs = false;
 		bvec_set_page(&bv[nr++], extent->root->page, bytes,
 			      extent->offset + start);
 		done += bytes;
@@ -2794,7 +2804,8 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 		sock_rps_record_flow(sk);
 		lock_sock(sk);
 		if (io_opaque_send_direct(sk)) {
-			ret = io_opaque_tcp_send_bvec(d->store, sk, &msg, zero_copy);
+			ret = io_opaque_tcp_send_bvec(d->store, sk, &msg,
+						      zero_copy, maio_refs);
 			release_sock(sk);
 			goto sent;
 		}

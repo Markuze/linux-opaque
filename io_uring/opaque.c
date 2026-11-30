@@ -3260,6 +3260,8 @@ void io_opaque_rx_store_free(struct io_opaque_store *store)
 		io_opaque_rx_stop(store);
 		io_opaque_rx_destroy(store);
 	}
+	io_opaque_ubuf_pool_close(store->ubuf_pool);
+	store->ubuf_pool = NULL;
 	/* Last: every live/restored root and unused copy credit is back first. */
 	if (store->maio)
 		io_zcrx_maio_put(store->maio);
@@ -8888,14 +8890,55 @@ static __always_inline void io_opaque_ubuf_unpoison(struct io_opaque_ubuf *u)
 	kasan_mempool_unpoison_object(u, sizeof(*u));
 }
 
-static void io_opaque_ubuf_pool_destroy_work(struct work_struct *work)
+static void io_opaque_ubuf_finish(struct io_opaque_ubuf *u);
+
+static void io_opaque_ubuf_maio_defer_tasklet(struct tasklet_struct *t)
 {
-	struct io_opaque_ubuf_pool *pool = container_of(work, struct io_opaque_ubuf_pool, destroy_work);
-	io_opaque_mag_destroy(&pool->magazines);
-	WARN_ON_ONCE(magazine_depot_destroy(&pool->depot));
-	io_opaque_setup_free(pool->records);
+	struct io_opaque_ubuf_pool *pool =
+		from_tasklet(pool, t, maio_defer_tasklet);
+	struct llist_node *node = llist_del_all(&pool->maio_deferred);
+
+	while (node) {
+		struct llist_node *next = node->next;
+		struct io_opaque_ubuf *u =
+			llist_entry(node, struct io_opaque_ubuf, node);
+
+		io_opaque_ubuf_finish(u);
+		node = next;
+	}
+}
+
+static void io_opaque_ubuf_maio_defer_work(struct irq_work *work)
+{
+	struct io_opaque_ubuf_pool *pool =
+		container_of(work, struct io_opaque_ubuf_pool, maio_defer_work);
+
+	tasklet_schedule(&pool->maio_defer_tasklet);
+}
+
+static void io_opaque_ubuf_pool_destroy_sync(struct io_opaque_ubuf_pool *pool)
+{
+	if (pool->maio) {
+		irq_work_sync(&pool->maio_defer_work);
+		tasklet_kill(&pool->maio_defer_tasklet);
+	}
+	if (pool->fixed) {
+		io_opaque_mag_destroy(&pool->magazines);
+		WARN_ON_ONCE(magazine_depot_destroy(&pool->depot));
+		io_opaque_setup_free(pool->records);
+	}
+	if (pool->maio)
+		io_zcrx_maio_put(pool->maio);
 	IO_OPAQUE_UBUF_POOL_GONE();
 	io_opaque_setup_free(pool);
+}
+
+static void io_opaque_ubuf_pool_destroy_work(struct work_struct *work)
+{
+	struct io_opaque_ubuf_pool *pool =
+		container_of(work, struct io_opaque_ubuf_pool, destroy_work);
+
+	io_opaque_ubuf_pool_destroy_sync(pool);
 }
 
 static struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_new(void)
@@ -8909,7 +8952,29 @@ static struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_new(void)
 	refcount_set(&pool->refs, 1);
 	spin_lock_init(&pool->lock);
 	INIT_WORK(&pool->destroy_work, io_opaque_ubuf_pool_destroy_work);
+	init_llist_head(&pool->maio_deferred);
+	init_irq_work(&pool->maio_defer_work, io_opaque_ubuf_maio_defer_work);
+	tasklet_setup(&pool->maio_defer_tasklet, io_opaque_ubuf_maio_defer_tasklet);
 	IO_OPAQUE_UBUF_POOL_MADE();
+	return pool;
+}
+
+struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_rx_create(struct io_ring_ctx *ctx,
+							  u32 zcrx_id, bool mapped)
+{
+	struct io_opaque_ubuf_pool *pool;
+
+	pool = io_opaque_ubuf_pool_new();
+	if (!pool)
+		return NULL;
+	if (mapped) {
+		pool->maio = io_zcrx_maio_get(ctx, zcrx_id);
+		if (!pool->maio) {
+			IO_OPAQUE_UBUF_POOL_GONE();
+			io_opaque_setup_free(pool);
+			return NULL;
+		}
+	}
 	return pool;
 }
 
@@ -8966,8 +9031,8 @@ fail:
 static void io_opaque_ubuf_pool_unref(struct io_opaque_ubuf_pool *pool)
 {
 	if (refcount_dec_and_test(&pool->refs)) {
-		if (pool->fixed) {
-			/* Final skb completion may own a socket: defer every free. */
+		if (pool->fixed || pool->maio) {
+			/* Final skb completion may run in softirq or hold sk_lock: defer free. */
 			queue_work(system_dfl_wq, &pool->destroy_work);
 			return;
 		}
@@ -9100,7 +9165,8 @@ static void io_opaque_ubuf_pool_close(struct io_opaque_ubuf_pool *pool)
 	if (pool->fixed) {
 		WARN_ON_ONCE(pool->closed);
 		WRITE_ONCE(pool->closed, true);
-		io_opaque_ubuf_pool_unref(pool);
+		if (refcount_dec_and_test(&pool->refs))
+			io_opaque_ubuf_pool_destroy_sync(pool);
 		return;
 	}
 	done = xchg(&pool->done.first, IO_OPAQUE_UBUF_POOL_CLOSED);
@@ -9112,26 +9178,21 @@ static void io_opaque_ubuf_pool_close(struct io_opaque_ubuf_pool *pool)
 	spin_unlock_irqrestore(&pool->lock, flags);
 	io_opaque_ubuf_free_chain(done);
 	io_opaque_ubuf_free_chain(stock);
-	io_opaque_ubuf_pool_unref(pool);
+	if (refcount_dec_and_test(&pool->refs))
+		io_opaque_ubuf_pool_destroy_sync(pool);
 }
 
-/* The pages go back, whichever context frees the last skb that shares the ubuf. */
-void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool success)
+static void io_opaque_ubuf_finish(struct io_opaque_ubuf *u)
 {
-	struct io_opaque_ubuf *u = container_of(uarg, struct io_opaque_ubuf, uarg);
 	unsigned int i;
 
-	/*
-	 * Told by skb_copy_ubufs() that the data was copied: a consumer did not wait. Or by
-	 * __pskb_pull_tail(), which says it when the last fragment of an skb is pulled into the
-	 * head, as the stack does to sum the skb of a bound store in software.
-	 */
-	if (!success)
-		io_opaque_count(IO_OPAQUE_STAT_SEND_UBUF_COPIED, 1);
-	if (!refcount_dec_and_test(&uarg->refcnt))
-		return;
-	for (i = 0; i < u->nr; i++)
-		folio_put(u->folio[i]);
+	for (i = 0; i < u->nr; i++) {
+		if (u->maio_mask & BIT(i))
+			io_zcrx_maio_page_put(u->pool->maio,
+					      folio_page(u->folio[i], 0));
+		else
+			folio_put(u->folio[i]);
+	}
 	if (u->pool && u->pool->fixed) {
 		struct io_opaque_ubuf_pool *pool = u->pool;
 		u32 index = u - pool->records;
@@ -9148,6 +9209,30 @@ void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool s
 	if (u->pool && io_opaque_ubuf_pool_push(u->pool, u))
 		return;
 	io_opaque_ubuf_free(u);
+}
+
+/* The pages go back, whichever context frees the last skb that shares the ubuf. */
+void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool success)
+{
+	struct io_opaque_ubuf *u = container_of(uarg, struct io_opaque_ubuf, uarg);
+
+	/*
+	 * Told by skb_copy_ubufs() that the data was copied: a consumer did not wait. Or by
+	 * __pskb_pull_tail(), which says it when the last fragment of an skb is pulled into the
+	 * head, as the stack does to sum the skb of a bound store in software.
+	 */
+	if (!success)
+		io_opaque_count(IO_OPAQUE_STAT_SEND_UBUF_COPIED, 1);
+	if (!refcount_dec_and_test(&uarg->refcnt))
+		return;
+	if (unlikely(u->maio_mask && (in_hardirq() || in_nmi()))) {
+		struct io_opaque_ubuf_pool *pool = u->pool;
+
+		llist_add(&u->node, &pool->maio_deferred);
+		irq_work_queue(&pool->maio_defer_work);
+		return;
+	}
+	io_opaque_ubuf_finish(u);
 }
 
 /*
@@ -9191,6 +9276,7 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 	struct io_opaque_ubuf_pool *pool = NULL;
 	struct ubuf_info *cur = skb_zcopy(skb);
 	struct io_opaque_ubuf *u;
+	bool maio_refs = false;
 	u8 flags = 0;
 
 	/* TCP passes the msg_ubuf of the send; a caller that is not a send passes none. */
@@ -9200,11 +9286,17 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 
 		pool = mub->pool;
 		flags = uarg->flags;
+		maio_refs = mub->maio_refs;
 	}
 	if (cur) {
+		struct io_opaque_ubuf *cu;
+
 		if (cur->type != UBUF_TYPE_IO_OPAQUE ||
 		    ((cur->flags ^ flags) & SKBFL_SHARED_FRAG) ||
 		    skb_shinfo(skb)->nr_frags >= READ_ONCE(net_hotdata.sysctl_max_skb_frags))
+			return -EEXIST;
+		cu = container_of(cur, struct io_opaque_ubuf, uarg);
+		if (maio_refs && (!cu->pool || cu->pool != pool))
 			return -EEXIST;
 		return 0;
 	}
@@ -9229,6 +9321,7 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 	u->uarg.flags = io_opaque_ubuf_flags() | flags;
 	refcount_set(&u->uarg.refcnt, 1);
 	u->nr = 0;
+	u->maio_mask = 0;
 	skb_zcopy_init(skb, &u->uarg);
 	io_opaque_count(IO_OPAQUE_STAT_SEND_MANAGED_SKBS, 1);
 	return 0;
@@ -9295,8 +9388,8 @@ static inline struct page *io_opaque_seg_page(const struct bio_vec *bv)
  * the skb first). Returns 0 with the bytes added, or -EMSGSIZE if the skb
  * cannot take any more, in which case TCP starts another when nothing was added.
  */
-static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
-					    size_t length)
+static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
+				      size_t length, bool maio_refs)
 {
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	struct ubuf_info *uarg = skb_zcopy(skb);
@@ -9309,6 +9402,7 @@ static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 	struct page *held = NULL;
 	skb_frag_t *last = NULL;
 	struct io_opaque_ubuf *u;
+	bool use_maio;
 	int ret = 0;
 
 	if (WARN_ON_ONCE(!uarg || uarg->type != UBUF_TYPE_IO_OPAQUE || !iov_iter_is_bvec(from)))
@@ -9324,6 +9418,7 @@ static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 		return spliced < 0 ? -EFAULT : 0;
 	}
 	u = container_of(uarg, struct io_opaque_ubuf, uarg);
+	use_maio = maio_refs && u->pool && u->pool->maio;
 	if (!nr) {
 		shinfo->flags |= SKBFL_MANAGED_FRAG_REFS;
 	} else {
@@ -9367,7 +9462,12 @@ static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 						ret = -EMSGSIZE;
 						break;
 					}
-					folio_get(folio);
+					if (use_maio) {
+						io_zcrx_maio_page_get(u->pool->maio, page);
+						u->maio_mask |= BIT(u->nr);
+					} else {
+						folio_get(folio);
+					}
 					u->folio[u->nr++] = folio;
 					refs++;
 				}
@@ -9397,6 +9497,18 @@ static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 	return ret;
 }
 
+static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
+				  size_t length)
+{
+	return __io_opaque_sg_from_iter(skb, from, length, false);
+}
+
+static int io_opaque_sg_from_iter_maio(struct sk_buff *skb,
+				       struct iov_iter *from, size_t length)
+{
+	return __io_opaque_sg_from_iter(skb, from, length, true);
+}
+
 /*
  * Whether a body that is spliced goes out as managed fragments: when the
  * send calls tcp_sendmsg_locked() itself, not on a socket that TCP fast open
@@ -9412,6 +9524,8 @@ static bool io_opaque_sends_managed(const struct sock *sk)
 static int __init io_opaque_ubuf_init(void)
 {
 	BUILD_BUG_ON(MAX_SKB_FRAGS > U8_MAX);
+	BUILD_BUG_ON(sizeof_field(struct io_opaque_ubuf, maio_mask) * BITS_PER_BYTE <
+		     MAX_SKB_FRAGS);
 	/* A cache that failed leaves every send spliced. */
 	io_opaque_ubuf_cache = KMEM_CACHE(io_opaque_ubuf, 0);
 	return 0;
@@ -9467,7 +9581,7 @@ bool io_opaque_send_direct(const struct sock *sk)
 }
 
 int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
-			    struct msghdr *msg, bool zero_copy)
+			    struct msghdr *msg, bool zero_copy, bool maio_refs)
 {
 	struct io_opaque_msg_ubuf mub;
 	int ret;
@@ -9479,9 +9593,11 @@ int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
 		};
 		mub.pool = READ_ONCE(store->ubuf_pool);
 		mub.exhausted = false;
+		mub.maio_refs = maio_refs && mub.pool && mub.pool->maio;
 		msg->msg_flags |= MSG_ZEROCOPY;
 		msg->msg_ubuf = &mub.uarg;
-		msg->sg_from_iter = io_opaque_sg_from_iter;
+		msg->sg_from_iter = mub.maio_refs ? io_opaque_sg_from_iter_maio :
+						    io_opaque_sg_from_iter;
 		ret = tcp_sendmsg_locked(sk, msg, iov_iter_count(&msg->msg_iter));
 		if (ret == -ENOMEM && mub.exhausted) {
 			msg->msg_flags &= ~MSG_ZEROCOPY;
@@ -9874,6 +9990,7 @@ again:
 			};
 			mub.pool = READ_ONCE(store->ubuf_pool);
 			mub.exhausted = false;
+			mub.maio_refs = false;
 			msg.msg_flags |= MSG_ZEROCOPY;
 			msg.msg_ubuf = &mub.uarg;
 			msg.sg_from_iter = io_opaque_sg_from_iter;

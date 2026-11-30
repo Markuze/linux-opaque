@@ -704,6 +704,8 @@ struct io_opaque_ubuf {
 	struct ubuf_info uarg;
 	/* Entries of folio[]. */
 	u8 nr;
+	/* Bit i set: folio[i] holds a MAIO pool ref via pool->maio, not folio_get(). */
+	u32 maio_mask;
 	/*
 	 * Link in the pool of a ubuf that has completed and is waiting for a skb.
 	 * KASAN poisons a ubuf in the pool but for this (io_opaque_ubuf_poison()).
@@ -736,6 +738,10 @@ struct io_opaque_ubuf_pool {
 	struct io_opaque_mag magazines;
 	refcount_t refs;
 	struct work_struct destroy_work;
+	struct io_zcrx_ifq *maio;
+	struct llist_head maio_deferred;
+	struct irq_work maio_defer_work;
+	struct tasklet_struct maio_defer_tasklet;
 	struct llist_head done ____cacheline_aligned_in_smp;
 	atomic_t nr;
 	spinlock_t lock ____cacheline_aligned_in_smp;
@@ -767,6 +773,7 @@ struct io_opaque_msg_ubuf {
 	/* The pool of the send's store, for the ubufs of its skbs; or none. */
 	struct io_opaque_ubuf_pool *pool;
 	bool exhausted;
+	bool maio_refs;
 };
 
 /* Evaluation tunables; module parameters, not ABI. */
@@ -1200,8 +1207,10 @@ void io_opaque_compact_work(struct work_struct *work);
 int io_opaque_compact_start(struct io_opaque_req *op);
 int io_opaque_set_policy(struct io_opaque_req *op);
 struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_fixed(u32 nr);
+struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_rx_create(struct io_ring_ctx *ctx,
+							  u32 zcrx_id, bool mapped);
 bool io_opaque_send_direct(const struct sock *sk);
 int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
-			    struct msghdr *msg, bool zero_copy);
+			    struct msghdr *msg, bool zero_copy, bool maio_refs);
 
 #endif
