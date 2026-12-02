@@ -778,6 +778,10 @@ struct io_opaque_msg_ubuf {
 	struct ubuf_info uarg;
 	/* The pool of the send's store, for the ubufs of its skbs; or none. */
 	struct io_opaque_ubuf_pool *pool;
+	const struct bio_vec *steal_base;
+	u32 steal_nr;
+	u32 steal_in;
+	u32 steal_out;
 	bool exhausted;
 	bool maio_refs;
 	bool pp_refs;
@@ -1219,6 +1223,7 @@ struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_rx_create(struct io_ring_ctx *ct
 bool io_opaque_send_direct(const struct sock *sk);
 int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
 			    struct msghdr *msg, bool zero_copy, bool maio_refs,
-			    bool pp_refs);
+			    bool pp_refs, const struct bio_vec *steal_base,
+			    u32 steal_nr, u32 steal_in, u32 *steal_out);
 
 #endif

@@ -300,9 +300,16 @@ static void io_opaque_rx_root_put_batch(struct io_opaque_rx *d,
 #endif
 	if (d->last_root == root)
 		d->last_root = NULL;
-	if (root->kind >= IO_OPAQUE_RX_MAIO_PAGE)
+	if (root->kind >= IO_OPAQUE_RX_MAIO_PAGE &&
+	    d->root_index[(size_t)root->copy_index * IO_OPAQUE_RX_MAIO_REFS +
+			  root->kind - IO_OPAQUE_RX_MAIO_PAGE] == root)
 		d->root_index[(size_t)root->copy_index * IO_OPAQUE_RX_MAIO_REFS +
 			      root->kind - IO_OPAQUE_RX_MAIO_PAGE] = NULL;
+	if (root->ref_stolen) {
+		root->ref_stolen = false;
+		d->page_puts++;
+		goto out_free;
+	}
 	switch (root->kind) {
 	case IO_OPAQUE_RX_COPY:
 		d->copy_stack[d->copy_free++] = root->copy_index;
@@ -354,8 +361,10 @@ static void io_opaque_rx_root_put_batch(struct io_opaque_rx *d,
 		d->page_puts++;
 		break;
 	}
+out_free:
 	root->page = NULL;
 	root->writable = false;
+	root->ref_stolen = false;
 	list_add(&root->free, &d->free_roots);
 	d->roots_free++;
 }
@@ -2830,6 +2839,43 @@ complete:
 	return IOU_COMPLETE;
 }
 
+static void io_opaque_rx_mark_stolen(struct io_opaque_rx *d,
+				     struct io_opaque_rx_object *object,
+				     u64 start_off, u32 steal_out)
+{
+	struct io_opaque_rx_extent *extent;
+	u64 position = 0, off = start_off;
+	u32 idx = 0;
+
+	list_for_each_entry(extent, &object->extents, link) {
+		if (off >= position + extent->length) {
+			position += extent->length;
+			continue;
+		}
+		if (steal_out & BIT(idx)) {
+			struct io_opaque_rx_root *r = extent->root;
+
+			if (d->last_root == r)
+				d->last_root = NULL;
+			if (r->kind >= IO_OPAQUE_RX_MAIO_PAGE) {
+				size_t slot = (size_t)r->copy_index *
+					      IO_OPAQUE_RX_MAIO_REFS +
+					      r->kind - IO_OPAQUE_RX_MAIO_PAGE;
+
+				if (d->root_index[slot] == r)
+					d->root_index[slot] = NULL;
+			}
+			r->ref_stolen = true;
+			steal_out &= ~BIT(idx);
+			if (!steal_out)
+				break;
+		}
+		idx++;
+		off = position + extent->length;
+		position += extent->length;
+	}
+}
+
 int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 {
 	struct io_opaque_rx_cmd *cmd = req->async_data;
@@ -2840,9 +2886,11 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 	struct io_opaque_rx_extent *extent;
 	struct msghdr msg = {};
 	struct sock *sk;
-	u64 off, position = 0;
+	u64 off, start_off, position = 0;
 	u32 remaining, done = 0, nr = 0;
+	u32 steal_in = 0, steal_out = 0;
 	bool zero_copy = true;
+	bool steal_last = !!(cmd->op.send_flags & IORING_OPAQUE_SEND_LAST);
 	bool maio_refs = d->store->maio && d->store->ubuf_pool && d->store->ubuf_pool->maio;
 	bool pp_refs = IS_ENABLED(CONFIG_PAGE_POOL) && !d->store->maio &&
 		       d->store->ubuf_pool;
@@ -2882,6 +2930,7 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 		goto finish;
 	}
 	off = cmd->op.offset + cmd->op.progress;
+	start_off = off;
 	remaining = cmd->op.total_length - cmd->op.progress;
 	list_for_each_entry(extent, &object->extents, link) {
 		u32 start, bytes;
@@ -2904,6 +2953,12 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 			maio_refs = false;
 		if (pp_refs && extent->root->kind != IO_OPAQUE_RX_POOL)
 			pp_refs = false;
+		if (steal_last && extent->root->refs == 1 &&
+		    !extent->root->ref_stolen &&
+		    start + bytes == extent->length &&
+		    ((maio_refs && extent->root->kind == IO_OPAQUE_RX_MAIO_POOL) ||
+		     (pp_refs && extent->root->kind == IO_OPAQUE_RX_POOL)))
+			steal_in |= BIT(nr);
 		bvec_set_page(&bv[nr++], extent->root->page, bytes,
 			      extent->offset + start);
 		done += bytes;
@@ -2916,6 +2971,8 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 		ret = -EIO;
 		goto finish;
 	}
+	if (!zero_copy || (!maio_refs && !pp_refs))
+		steal_in = 0;
 
 	msg.msg_flags = MSG_NOSIGNAL | cmd->op.msg_flags;
 	if (issue_flags & IO_URING_F_NONBLOCK)
@@ -2931,8 +2988,18 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 		if (io_opaque_send_direct(sk)) {
 			ret = io_opaque_tcp_send_bvec(d->store, sk, &msg,
 						      zero_copy, maio_refs,
-						      pp_refs);
+						      pp_refs, bv, nr,
+						      steal_in, &steal_out);
 			release_sock(sk);
+			if (steal_out) {
+				io_opaque_rx_mark_stolen(d, object, start_off,
+							 steal_out);
+				if (!cmd->tx_object) {
+					object->published = false;
+					cmd->tx_object = object;
+					cmd->op.consumed = true;
+				}
+			}
 			goto sent;
 		}
 		release_sock(sk);

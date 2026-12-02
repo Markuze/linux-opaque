@@ -1035,7 +1035,7 @@ static void io_opaque_backing_put(struct io_opaque_store *store,
 {
 	unsigned int units = backing->units;
 
-	if (backing->gc_released)
+	if (backing->gc_released || !units)
 		return;
 	switch (backing->ref) {
 	case IO_OPAQUE_REF_PAGE:
@@ -7831,6 +7831,8 @@ static void io_opaque_vec_window(struct io_opaque_req *op)
 	struct io_opaque_vec *vec = op->vec;
 	u32 n = 0, bytes = 0;
 
+	op->window_extent = NULL;
+	op->window_nr = 0;
 	while (vec->cursor_entry < vec->nr && n < IO_OPAQUE_SEND_WINDOW) {
 		const struct io_uring_opaque_send_entry *ent = &vec->ent[vec->cursor_entry];
 		const struct io_opaque_data *data = vec->pin[vec->cursor_entry];
@@ -8169,7 +8171,9 @@ static void io_opaque_send_window(struct io_opaque_req *op)
 {
 	struct io_opaque_extent *extent = op->cursor_extent;
 	u32 n = 0, bytes = 0;
+	bool whole = !op->cursor_offset;
 
+	op->window_extent = whole ? extent : NULL;
 	/* op->iter may refer to this array until every byte of its window is sent. */
 	while (op->cursor_remaining && n < IO_OPAQUE_SEND_WINDOW) {
 		u32 take = min(extent->length - op->cursor_offset, op->cursor_remaining);
@@ -8183,8 +8187,11 @@ static void io_opaque_send_window(struct io_opaque_req *op)
 			op->cursor_offset = 0;
 			if (op->cursor_remaining)
 				extent = io_opaque_data_next(op->data, extent);
+		} else {
+			whole = false;
 		}
 	}
+	op->window_nr = whole ? n : 0;
 	op->cursor_extent = extent;
 	iov_iter_bvec(&op->iter, ITER_SOURCE, op->window, n, bytes);
 }
@@ -9570,11 +9577,56 @@ enum io_opaque_sg_mode {
 	IO_OPAQUE_SG_PP,
 };
 
+static bool io_opaque_msg_try_steal(struct io_opaque_msg_ubuf *mub,
+				    const struct bio_vec *bv)
+{
+	unsigned long idx;
+
+	if (!mub || !mub->steal_in || bv < mub->steal_base)
+		return false;
+	idx = bv - mub->steal_base;
+	if (idx >= mub->steal_nr || !(mub->steal_in & BIT(idx)) ||
+	    (mub->steal_out & BIT(idx)))
+		return false;
+	mub->steal_out |= BIT(idx);
+	return true;
+}
+
+static int io_opaque_ubuf_add_folio(struct io_opaque_ubuf *u,
+				    struct io_opaque_msg_ubuf *mub,
+				    const struct bio_vec *bv,
+				    struct page *page, bool end_of_seg,
+				    bool use_maio, bool use_pp)
+{
+	struct folio *folio = page_folio(page);
+	bool stolen;
+
+	if (unlikely(u->nr == ARRAY_SIZE(u->folio)))
+		return io_opaque_ubuf_holds(u, folio) ? 0 : -EMSGSIZE;
+	stolen = (use_maio || use_pp) && end_of_seg &&
+		 io_opaque_msg_try_steal(mub, bv);
+	if (use_maio) {
+		if (!stolen)
+			io_zcrx_maio_page_get(u->pool->maio, page);
+		u->maio_mask |= BIT(u->nr);
+	} else if (use_pp) {
+		if (!stolen)
+			page_pool_ref_netmem(page_to_netmem(page));
+		u->pp_mask |= BIT(u->nr);
+	} else {
+		folio_get(folio);
+	}
+	u->folio[u->nr++] = folio;
+	return 1;
+}
+
 static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 				    size_t length, enum io_opaque_sg_mode mode)
 {
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	struct ubuf_info *uarg = skb_zcopy(skb);
+	struct msghdr *msg = container_of(from, struct msghdr, msg_iter);
+	struct io_opaque_msg_ubuf *mub = NULL;
 	unsigned int limit = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
 	unsigned int nr = shinfo->nr_frags, refs = 0;
 	const struct bio_vec *bv = from->bvec;
@@ -9589,6 +9641,8 @@ static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 
 	if (WARN_ON_ONCE(!uarg || uarg->type != UBUF_TYPE_IO_OPAQUE || !iov_iter_is_bvec(from)))
 		return -EFAULT;
+	if (msg->msg_ubuf && msg->msg_ubuf->type == UBUF_TYPE_IO_OPAQUE_MSG)
+		mub = container_of(msg->msg_ubuf, struct io_opaque_msg_ubuf, uarg);
 	if (nr && !skb_zcopy_managed(skb)) {
 		ssize_t spliced;
 
@@ -9638,25 +9692,15 @@ static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 				break;
 			}
 			if (page != held) {
-				struct folio *folio = page_folio(page);
+				int add = io_opaque_ubuf_add_folio(u, mub, bv, page,
+								   skip + part == bv->bv_len,
+								   use_maio, use_pp);
 
-				if (!io_opaque_ubuf_holds(u, folio)) {
-					if (u->nr == ARRAY_SIZE(u->folio)) {
-						ret = -EMSGSIZE;
-						break;
-					}
-					if (use_maio) {
-						io_zcrx_maio_page_get(u->pool->maio, page);
-						u->maio_mask |= BIT(u->nr);
-					} else if (use_pp) {
-						page_pool_ref_netmem(page_to_netmem(page));
-						u->pp_mask |= BIT(u->nr);
-					} else {
-						folio_get(folio);
-					}
-					u->folio[u->nr++] = folio;
-					refs++;
+				if (add < 0) {
+					ret = add;
+					break;
 				}
+				refs += add;
 				held = page;
 			}
 			last = &shinfo->frags[nr];
@@ -9776,17 +9820,24 @@ bool io_opaque_send_direct(const struct sock *sk)
 
 int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
 			    struct msghdr *msg, bool zero_copy, bool maio_refs,
-			    bool pp_refs)
+			    bool pp_refs, const struct bio_vec *steal_base,
+			    u32 steal_nr, u32 steal_in, u32 *steal_out)
 {
 	struct io_opaque_msg_ubuf mub;
 	int ret;
 
+	if (steal_out)
+		*steal_out = 0;
 	if (zero_copy && io_opaque_sends_managed(sk)) {
 		mub.uarg = (struct ubuf_info) {
 			.type = UBUF_TYPE_IO_OPAQUE_MSG,
 			.flags = io_opaque_send_ubuf_flags(store),
 		};
 		mub.pool = READ_ONCE(store->ubuf_pool);
+		mub.steal_base = steal_base;
+		mub.steal_nr = steal_nr;
+		mub.steal_in = steal_in;
+		mub.steal_out = 0;
 		mub.exhausted = false;
 		mub.maio_refs = maio_refs && mub.pool && mub.pool->maio;
 		mub.pp_refs = IS_ENABLED(CONFIG_PAGE_POOL) && !mub.maio_refs &&
@@ -9797,7 +9848,9 @@ int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
 				    mub.pp_refs ? io_opaque_sg_from_iter_pp :
 						  io_opaque_sg_from_iter;
 		ret = tcp_sendmsg_locked(sk, msg, iov_iter_count(&msg->msg_iter));
-		if (ret == -ENOMEM && mub.exhausted) {
+		if (steal_out)
+			*steal_out = mub.steal_out;
+		if (ret == -ENOMEM && mub.exhausted && !mub.steal_out) {
 			msg->msg_flags &= ~MSG_ZEROCOPY;
 			msg->msg_flags |= MSG_SPLICE_PAGES;
 			msg->msg_ubuf = NULL;
@@ -9913,6 +9966,46 @@ static int io_opaque_send_security(struct socket *sock, struct msghdr *msg,
 #include "opaque_udp_test.c"
 #endif
 
+static u32 io_opaque_data_steal_mask_from(struct io_opaque_data *data,
+					  struct io_opaque_extent *start,
+					  u32 nr, enum io_opaque_ref want_ref)
+{
+	struct io_opaque_extent *extent;
+	u32 idx = 0, mask = 0;
+
+	if (!start || !nr || nr > 32 || refcount_read(&data->refs) != 1)
+		return 0;
+	for (extent = start; extent && idx < nr;
+	     extent = io_opaque_data_next(data, extent), idx++) {
+		struct io_opaque_backing *b = extent->backing;
+
+		if (b->ref == want_ref && b->units == 1 && !b->gc_released &&
+		    refcount_read(&b->refs) == 1 &&
+		    !(atomic64_read(&b->release_state) &
+		      IO_OPAQUE_RELEASE_SERIALIZED))
+			mask |= BIT(idx);
+	}
+	return mask;
+}
+
+static void io_opaque_data_apply_steal_from(struct io_opaque_data *data,
+					    struct io_opaque_extent *start,
+					    u32 nr, u32 stolen)
+{
+	struct io_opaque_extent *extent;
+	u32 idx = 0;
+
+	if (!start || !stolen)
+		return;
+	for (extent = start; extent && idx < nr && stolen;
+	     extent = io_opaque_data_next(data, extent), idx++) {
+		if (stolen & BIT(idx)) {
+			extent->backing->units = 0;
+			stolen &= ~BIT(idx);
+		}
+	}
+}
+
 static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flags)
 {
 	struct io_opaque_req *op = req->async_data;
@@ -10015,6 +10108,12 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 				.flags = io_opaque_send_ubuf_flags(op->store),
 			};
 			mub.pool = ubuf_pool;
+			mub.steal_base = bv;
+			mub.steal_nr = nr;
+			mub.steal_in = io_opaque_data_steal_mask_from(
+				data, io_opaque_data_first(data), nr,
+				IO_OPAQUE_REF_PP);
+			mub.steal_out = 0;
 			mub.exhausted = false;
 			mub.maio_refs = false;
 			mub.pp_refs = true;
@@ -10036,7 +10135,12 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 	if (!ret) {
 		ret = udp_sendmsg_one_named(sock->sk, &msg,
 					    op->length - op->progress, &copied);
-		if (ret == -ENOMEM && pp_managed && mub.exhausted) {
+		if (pp_managed && mub.steal_out)
+			io_opaque_data_apply_steal_from(data,
+							io_opaque_data_first(data),
+							nr, mub.steal_out);
+		if (ret == -ENOMEM && pp_managed && mub.exhausted &&
+		    !mub.steal_out) {
 			msg.msg_flags &= ~MSG_ZEROCOPY;
 			msg.msg_flags |= MSG_SPLICE_PAGES;
 			msg.msg_ubuf = NULL;
@@ -10222,6 +10326,10 @@ again:
 				.flags = io_opaque_send_ubuf_flags(store),
 			};
 			mub.pool = READ_ONCE(store->ubuf_pool);
+			mub.steal_base = NULL;
+			mub.steal_nr = 0;
+			mub.steal_in = 0;
+			mub.steal_out = 0;
 			mub.exhausted = false;
 			maio_refs = !op->suffix_length && mub.pool && mub.pool->maio &&
 				    io_opaque_send_maio_refs(op);
@@ -10229,6 +10337,19 @@ again:
 				  io_opaque_send_pp_refs(op);
 			mub.maio_refs = maio_refs;
 			mub.pp_refs = pp_refs;
+			if ((maio_refs || pp_refs) &&
+			    !(op->send_flags & IORING_OPAQUE_SEND_VECTOR) &&
+			    op->consumed && op->data && !op->offset &&
+			    op->length == op->data->length &&
+			    op->window_extent && op->window_nr) {
+				mub.steal_base = op->window;
+				mub.steal_nr = op->window_nr;
+				mub.steal_in = io_opaque_data_steal_mask_from(
+					op->data, op->window_extent,
+					op->window_nr,
+					maio_refs ? IO_OPAQUE_REF_MAIO :
+						    IO_OPAQUE_REF_PP);
+			}
 			if (!maio_refs && !pp_refs)
 				io_opaque_send_mark_sent(op);
 			msg.msg_flags |= MSG_ZEROCOPY;
@@ -10255,7 +10376,13 @@ again:
 		IO_OPAQUE_SEND_LOCKED_CALL();
 		IO_OPAQUE_SEND_PART(&msg, &mub, true);
 		ret = tcp_sendmsg_locked(sk, &msg, iov_iter_count(&msg.msg_iter));
-		if (ret == -ENOMEM && body && msg.msg_ubuf == &mub.uarg && mub.exhausted) {
+		if (body && msg.msg_ubuf == &mub.uarg && mub.steal_out)
+			io_opaque_data_apply_steal_from(op->data,
+							op->window_extent,
+							op->window_nr,
+							mub.steal_out);
+		if (ret == -ENOMEM && body && msg.msg_ubuf == &mub.uarg &&
+		    mub.exhausted && !mub.steal_out) {
 			/* link_skb failed before consuming input: use ordinary page refs. */
 			io_opaque_send_mark_sent(op);
 			msg.msg_flags &= ~MSG_ZEROCOPY;

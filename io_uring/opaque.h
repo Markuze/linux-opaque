@@ -107,8 +107,10 @@ struct io_opaque_req {
 				struct sockaddr_in destination;
 			};
 			struct io_opaque_extent *cursor_extent;
+			struct io_opaque_extent *window_extent;
 			u32 cursor_offset;
 			u32 cursor_remaining;
+			u8 window_nr;
 			struct list_head send;
 			struct io_opaque_tx *tx;
 			void *framing;

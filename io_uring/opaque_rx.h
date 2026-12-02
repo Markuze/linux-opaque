@@ -33,6 +33,7 @@ struct io_opaque_rx_root {
 	u32 copy_index;
 	enum io_opaque_rx_ref kind;
 	bool writable;
+	bool ref_stolen;
 };
 
 struct io_opaque_rx_extent {
