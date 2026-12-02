@@ -2069,17 +2069,21 @@ static int io_opaque_rx_prepare_skb(struct io_opaque_rx_cmd *cmd, struct sk_buff
 	return 0;
 }
 
-/* Capture one page-bounded part of a layout already admitted by preflight. */
-static int io_opaque_rx_capture(struct io_opaque_rx_cmd *cmd, struct sk_buff *skb,
-				u32 offset, u32 length, bool shared)
+/* Capture page-bounded parts of a layout; @layout_checked skips redundant
+ * skb preflight checks and consumes consecutive fragments in a single O(N) pass.
+ */
+static int io_opaque_rx_capture_skb(struct io_opaque_rx_cmd *cmd,
+				    struct sk_buff *skb, u32 offset,
+				    u32 length, bool shared,
+				    bool layout_checked)
 {
 	struct io_opaque_rx *d = cmd->op.store->rx;
 	struct sk_buff *part;
-	u32 bytes, i;
+	u32 bytes, done = 0, i;
 
 	if (++d->visits > IO_OPAQUE_RX_VISITS)
 		return -EAGAIN;
-	if (!skb_frags_readable(skb))
+	if (!layout_checked && !skb_frags_readable(skb))
 		return -EIO;
 	shared |= skb_shared(skb) || skb_cloned(skb) || skb_has_shared_frag(skb);
 	bytes = skb_headlen(skb);
@@ -2093,7 +2097,8 @@ static int io_opaque_rx_capture(struct io_opaque_rx_cmd *cmd, struct sk_buff *sk
 		 * Unsafe ancestry still forces a copy; a source-held skb pool unit is
 		 * required before inspecting any borrowed pool/provider metadata.
 		 */
-		if (!d->store->maio && pool && io_opaque_rx_maio_page(skb, page))
+		if (!layout_checked && !d->store->maio && pool &&
+		    io_opaque_rx_maio_page(skb, page))
 			return -EOPNOTSUPP;
 		return io_opaque_rx_append_cause(cmd, page, offset_in_page(source),
 					      min(length, bytes - offset), pool, locked || shared
@@ -2102,28 +2107,48 @@ static int io_opaque_rx_capture(struct io_opaque_rx_cmd *cmd, struct sk_buff *sk
 						IORING_OPAQUE_RX_COPY_CAUSES));
 	}
 	offset -= bytes;
-	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+	for (i = 0; i < skb_shinfo(skb)->nr_frags && length; i++) {
 		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
-		struct page *page;
-		bool pool;
+		u32 frag_off, take;
 
 		if (++d->visits > IO_OPAQUE_RX_VISITS)
-			return -EAGAIN;
+			return done ?: -EAGAIN;
 		bytes = skb_frag_size(frag);
 		if (offset >= bytes) {
 			offset -= bytes;
 			continue;
 		}
-		length = min(length, bytes - offset);
-		offset += skb_frag_off(frag);
-		page = skb_frag_page(frag) + (offset >> PAGE_SHIFT);
-		pool = IS_ENABLED(CONFIG_PAGE_POOL) && skb->pp_recycle &&
-			page_pool_page_is_pp(compound_head(page));
-		/* Named RX still forbids provider callbacks; mapped RX uses typed roots. */
-		if (!d->store->maio && io_opaque_rx_maio_page(skb, page))
-			return -EOPNOTSUPP;
-		return io_opaque_rx_append(cmd, page, offset_in_page(offset), length, pool, shared);
+		take = min(length, bytes - offset);
+		frag_off = skb_frag_off(frag) + offset;
+		offset = 0;
+		while (take) {
+			struct page *page = skb_frag_page(frag) + (frag_off >> PAGE_SHIFT);
+			bool pool = IS_ENABLED(CONFIG_PAGE_POOL) && skb->pp_recycle &&
+				    page_pool_page_is_pp(compound_head(page));
+			int ret;
+
+			/* Named RX still forbids provider callbacks; mapped RX uses typed roots. */
+			if (!layout_checked && !d->store->maio &&
+			    io_opaque_rx_maio_page(skb, page))
+				return done ?: -EOPNOTSUPP;
+			ret = io_opaque_rx_append(cmd, page, offset_in_page(frag_off),
+						  take, pool, shared);
+			if (ret < 0)
+				return done ?: ret;
+			done += ret;
+			frag_off += ret;
+			take -= ret;
+			length -= ret;
+			if (!layout_checked)
+				return done;
+			if (cmd->nr_ready >= cmd->config.max_per_cqe || !length)
+				return done;
+			if (take && ++d->visits > IO_OPAQUE_RX_VISITS)
+				return done;
+		}
 	}
+	if (done)
+		return done;
 	skb_walk_frags(skb, part) {
 		if (++d->visits > IO_OPAQUE_RX_VISITS)
 			return -EAGAIN;
@@ -2131,10 +2156,20 @@ static int io_opaque_rx_capture(struct io_opaque_rx_cmd *cmd, struct sk_buff *sk
 			offset -= part->len;
 			continue;
 		}
-		return io_opaque_rx_capture(cmd, part, offset,
-					    min(length, part->len - offset), shared);
+		return io_opaque_rx_capture_skb(cmd, part, offset,
+						min(length, part->len - offset),
+						shared, layout_checked);
 	}
 	return -EIO;
+}
+
+/* Capture one page-bounded part of a layout already admitted by preflight. */
+static int __maybe_unused io_opaque_rx_capture(struct io_opaque_rx_cmd *cmd,
+					       struct sk_buff *skb,
+					       u32 offset, u32 length,
+					       bool shared)
+{
+	return io_opaque_rx_capture_skb(cmd, skb, offset, length, shared, false);
 }
 
 static int io_opaque_rx_actor(read_descriptor_t *desc, struct sk_buff *skb,
@@ -2160,7 +2195,11 @@ static int io_opaque_rx_actor(read_descriptor_t *desc, struct sk_buff *skb,
 	length = min_t(size_t, length, desc->count);
 	while (done < length && cmd->nr_ready < cmd->config.max_per_cqe &&
 	       d->activation_bytes < IO_OPAQUE_RX_BATCH) {
-		ret = io_opaque_rx_capture(cmd, skb, offset + done, length - done, false);
+		u32 budget = min_t(u32, length - done,
+				   IO_OPAQUE_RX_BATCH - d->activation_bytes);
+
+		ret = io_opaque_rx_capture_skb(cmd, skb, offset + done,
+					       budget, false, true);
 		if (ret < 0) {
 			desc->error = ret;
 			break;

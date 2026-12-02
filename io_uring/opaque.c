@@ -5311,6 +5311,7 @@ accounted:
 static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buff *skb,
 				  u32 offset, u32 len, bool shared, u32 base, bool borrowed)
 {
+	u64 orig_next = stream->next;
 	u32 consumed = 0, head = skb_headlen(skb), start = head;
 	struct io_opaque_req *keep = io_opaque_capture_keep(stream);
 	bool dense = keep && keep->dense_recv;
@@ -5347,9 +5348,16 @@ static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buf
 		}
 		if (ret == -ENOBUFS)
 			goto copy;
-		goto head_done;
+		if (ret <= 0)
+			goto out;
+		consumed += ret;
+		stream->next += ret;
+		offset += ret;
+		len -= ret;
+		if (!len || offset < head)
+			goto out;
 	}
-	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+	for (i = 0; i < skb_shinfo(skb)->nr_frags && len; i++) {
 		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
 		u32 size = skb_frag_size(frag);
 
@@ -5361,16 +5369,32 @@ static int io_opaque_capture_part(struct io_opaque_stream *stream, struct sk_buf
 		if (copy_frags ||
 		    io_opaque_need(stream, page_size(compound_head(skb_frag_page(frag)))) >
 		    retain_limit ||
-		    !io_opaque_retain(stream->store, skb, skb_frag_page(frag), &hold))
+		    !io_opaque_retain(stream->store, skb, skb_frag_page(frag), &hold)) {
+			if (consumed)
+				goto out;
 			goto copy;
+		}
 		src.frag = i;
 		src.from_entry = base + start >= stream->call_entry;
 		ret = io_opaque_append(stream, skb_frag_page(frag),
 				       skb_frag_off(frag) + offset - start, chunk, hold, &src);
-		if (ret == -ENOBUFS)
+		if (ret == -ENOBUFS) {
+			if (consumed)
+				goto out;
 			goto copy;
-		goto head_done;
+		}
+		if (ret <= 0)
+			goto out;
+		consumed += ret;
+		stream->next += ret;
+		offset += ret;
+		len -= ret;
+		if (offset < start + size)
+			goto out;
+		start += size;
 	}
+	if (consumed || !len)
+		goto out;
 	skb_walk_frags(skb, child) {
 		if (offset >= start + child->len) {
 			start += child->len;
@@ -5427,10 +5451,10 @@ copy:
 		if (ret < 0 && t.page)
 			io_opaque_copy_page_put(stream->store, dense ? keep : NULL, &t);
 	}
-
-head_done:
 	if (ret > 0)
 		consumed += ret;
+out:
+	stream->next = orig_next;
 	return consumed ?: ret;
 }
 
