@@ -146,6 +146,7 @@ struct io_zcrx_slot_cpu {
 	local_lock_t irq_lock;
 	struct io_zcrx_slot_cache task;
 	struct io_zcrx_slot_cache irq;
+	u32 last_chunk;
 };
 
 /*
@@ -381,8 +382,26 @@ void io_zcrx_maio_gc_complete_batch(struct io_zcrx_ifq *ifq,
 int io_zcrx_maio_gc_recycle_epoch(struct io_zcrx_ifq *ifq,
 				  struct page *page, u64 *epoch);
 void io_zcrx_maio_gc_reclaim(struct io_zcrx_ifq *ifq);
-bool io_zcrx_kmem_lookup(const struct io_zcrx_area *area,
-			 const struct page *page, u32 *slot);
+bool __io_zcrx_kmem_lookup_slow(const struct io_zcrx_area *area,
+				unsigned long pfn, u32 *slot);
+
+static inline bool io_zcrx_kmem_lookup(const struct io_zcrx_area *area,
+				       const struct page *page, u32 *slot)
+{
+	const struct io_zcrx_kmem *kmem = area->kmem;
+	unsigned long pfn = page_to_pfn(page);
+	u32 hint = raw_cpu_read(kmem->cpu->last_chunk);
+
+	if (likely(hint < kmem->nr_chunks)) {
+		const struct io_zcrx_kchunk *chunk = &kmem->chunks[hint];
+
+		if (likely(pfn - chunk->base_pfn < chunk->nr_pages)) {
+			*slot = chunk->first_slot + (pfn - chunk->base_pfn);
+			return true;
+		}
+	}
+	return __io_zcrx_kmem_lookup_slow(area, pfn, slot);
+}
 netmem_ref io_pp_maio_alloc_netmems(struct page_pool *pp, gfp_t gfp);
 bool io_pp_maio_release_netmem(struct page_pool *pp, netmem_ref netmem);
 u32 io_pp_maio_release_netmems(struct page_pool *pp, netmem_ref *netmems,
@@ -419,7 +438,16 @@ static inline void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq,
 void io_zcrx_maio_page_put_batch(struct io_zcrx_ifq *ifq, struct page **pages,
 				 u32 nr);
 struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq, u64 *area_off);
-bool io_zcrx_maio_page_owned(struct io_zcrx_ifq *ifq, struct page *page);
+static inline bool io_zcrx_maio_page_owned(struct io_zcrx_ifq *ifq,
+					   struct page *page)
+{
+	struct page_pool *pp;
+
+	if (!page_pool_page_is_pp(page))
+		return false;
+	pp = netmem_get_pp(page_to_netmem(page));
+	return pp->mp_ops == &io_uring_pp_maio_ops && io_pp_to_ifq(pp) == ifq;
+}
 bool io_zcrx_maio_pool_area_page(struct page *page);
 
 #else
