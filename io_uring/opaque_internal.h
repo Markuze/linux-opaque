@@ -354,6 +354,8 @@ struct io_opaque_data {
 	bool mapped;
 	/* Every extent holds an IO_OPAQUE_REF_MAIO pool reference. */
 	bool maio_pooled;
+	/* Every extent holds a non-MAIO IO_OPAQUE_REF_PP page_pool reference. */
+	bool pp_pooled;
 	/* Admission sets sent while holding a version pin; final put owns the rest. */
 	bool sent;
 	bool gc_enrolled;
@@ -708,6 +710,8 @@ struct io_opaque_ubuf {
 	u8 nr;
 	/* Bit i set: folio[i] holds a MAIO pool ref via pool->maio, not folio_get(). */
 	u32 maio_mask;
+	/* Bit i set: folio[i] holds a non-MAIO page_pool ref, not folio_get(). */
+	u32 pp_mask;
 	/*
 	 * Link in the pool of a ubuf that has completed and is waiting for a skb.
 	 * KASAN poisons a ubuf in the pool but for this (io_opaque_ubuf_poison()).
@@ -776,6 +780,7 @@ struct io_opaque_msg_ubuf {
 	struct io_opaque_ubuf_pool *pool;
 	bool exhausted;
 	bool maio_refs;
+	bool pp_refs;
 };
 
 /* Evaluation tunables; module parameters, not ABI. */
@@ -1213,6 +1218,7 @@ struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_rx_create(struct io_ring_ctx *ct
 							  u32 zcrx_id, bool mapped);
 bool io_opaque_send_direct(const struct sock *sk);
 int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
-			    struct msghdr *msg, bool zero_copy, bool maio_refs);
+			    struct msghdr *msg, bool zero_copy, bool maio_refs,
+			    bool pp_refs);
 
 #endif

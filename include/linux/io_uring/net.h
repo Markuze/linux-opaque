@@ -14,6 +14,12 @@ struct ubuf_info;
 void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 			     bool success);
 int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg);
+#else
+static inline int io_opaque_link_skb(struct sk_buff *skb,
+				     struct ubuf_info *uarg)
+{
+	return -EOPNOTSUPP;
+}
 #endif
 
 #if defined(CONFIG_IO_URING)

@@ -1345,11 +1345,14 @@ static int udp_sendmsg_gso_splice(struct sock *sk, struct flowi4 *fl4,
 					     max_frags);
 		if (!chunk) {
 			chunk = min_t(size_t, rem, ipc->gso_size);
-			slice_flags &= ~MSG_SPLICE_PAGES;
+			slice_flags &= ~(MSG_SPLICE_PAGES | MSG_ZEROCOPY);
+			sub_msg.msg_ubuf = NULL;
+			sub_msg.sg_from_iter = NULL;
 			*copied = true;
 		}
 		iov_iter_truncate(&sub_msg.msg_iter, chunk);
-		if (chunk < rem) {
+		if (chunk < rem ||
+		    ((slice_flags & MSG_ZEROCOPY) && sub_msg.msg_ubuf)) {
 			slice_rt = dst_rtable(dst_clone(&rt->dst));
 		} else {
 			slice_rt = rt;
@@ -1359,6 +1362,26 @@ static int udp_sendmsg_gso_splice(struct sock *sk, struct flowi4 *fl4,
 				  chunk + sizeof(struct udphdr),
 				  sizeof(struct udphdr), ipc, &slice_rt,
 				  &cork, slice_flags);
+		if (skb == ERR_PTR(-ENOMEM) &&
+		    (slice_flags & MSG_ZEROCOPY) && sub_msg.msg_ubuf) {
+			ip_rt_put(slice_rt);
+			sub_msg = *msg;
+			iov_iter_truncate(&sub_msg.msg_iter, chunk);
+			sub_msg.msg_ubuf = NULL;
+			sub_msg.sg_from_iter = NULL;
+			slice_flags = (slice_flags & ~MSG_ZEROCOPY) |
+				      MSG_SPLICE_PAGES;
+			if (chunk < rem) {
+				slice_rt = dst_rtable(dst_clone(&rt->dst));
+			} else {
+				slice_rt = rt;
+				*rtp = NULL;
+			}
+			skb = ip_make_skb(sk, fl4, ip_generic_getfrag, &sub_msg,
+					  chunk + sizeof(struct udphdr),
+					  sizeof(struct udphdr), ipc, &slice_rt,
+					  &cork, slice_flags);
+		}
 		if (IS_ERR_OR_NULL(skb)) {
 			ip_rt_put(slice_rt);
 			err = skb ? PTR_ERR(skb) : -EIO;
@@ -1589,8 +1612,39 @@ back_from_confirm:
 			unsigned int max_frags = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
 			bool over_frags = iov_iter_npages(&msg->msg_iter,
 							  max_frags + 1) > max_frags;
+			bool zc_managed = (msg->msg_flags & MSG_ZEROCOPY) &&
+					  msg->msg_ubuf;
+			bool can_zc_or_splice;
 
-			if (over_frags && (msg->msg_flags & MSG_SPLICE_PAGES) &&
+			if (zc_managed) {
+				unsigned int fragsize = ip_sk_use_pmtu(sk) ?
+					dst4_mtu(&rt->dst) :
+					READ_ONCE(rt->dst.dev->mtu);
+				unsigned int mtu = ipc.gso_size ? IP_MAX_MTU :
+						   min(fragsize, IP_MAX_MTU);
+				unsigned int fraghdrlen = sizeof(struct iphdr) +
+					(ipc.opt ? ipc.opt->opt.optlen : 0);
+
+				if (!(rt->dst.dev->features & NETIF_F_SG) ||
+				    !(rt->dst.dev->features &
+				      (NETIF_F_HW_CSUM | NETIF_F_IP_CSUM)) ||
+				    ((msg->msg_flags & MSG_MORE) &&
+				     !ipc.gso_size) ||
+				    (rt->dst.header_len &&
+				     !(rt->dst.dev->features &
+				       NETIF_F_HW_ESP_TX_CSUM)) ||
+				    ulen + fraghdrlen > mtu) {
+					msg->msg_flags &= ~MSG_ZEROCOPY;
+					msg->msg_flags |= MSG_SPLICE_PAGES;
+					msg->msg_ubuf = NULL;
+					msg->sg_from_iter = NULL;
+					zc_managed = false;
+				}
+			}
+
+			can_zc_or_splice = (msg->msg_flags & MSG_SPLICE_PAGES) ||
+					   zc_managed;
+			if (over_frags && can_zc_or_splice &&
 			    (rt->dst.dev->features & NETIF_F_SG) &&
 			    ipc.gso_size && len > ipc.gso_size &&
 			    iov_iter_is_bvec(&msg->msg_iter)) {
@@ -1609,11 +1663,14 @@ back_from_confirm:
 			}
 
 			/* Decide before sending: never retry a partially transmitted datagram. */
-			*copied = !(msg->msg_flags & MSG_SPLICE_PAGES) ||
+			*copied = !can_zc_or_splice ||
 				!(rt->dst.dev->features & NETIF_F_SG) ||
 				over_frags;
-			if (*copied)
-				msg->msg_flags &= ~MSG_SPLICE_PAGES;
+			if (*copied) {
+				msg->msg_flags &= ~(MSG_SPLICE_PAGES | MSG_ZEROCOPY);
+				msg->msg_ubuf = NULL;
+				msg->sg_from_iter = NULL;
+			}
 		}
 
 		skb = ip_make_skb(sk, fl4, ip_generic_getfrag, msg, ulen,

@@ -84,6 +84,7 @@
 #include <linux/netfilter_bridge.h>
 #include <linux/netlink.h>
 #include <linux/tcp.h>
+#include <linux/io_uring/net.h>
 #include <net/psp.h>
 
 static int
@@ -1199,7 +1200,15 @@ alloc_new_skb:
 			cork->tx_flags = 0;
 			skb_shinfo(skb)->tskey = tskey;
 			tskey = 0;
-			skb_zcopy_set(skb, uarg, &extra_uref);
+			if (uarg && uarg->type == UBUF_TYPE_IO_OPAQUE_MSG) {
+				err = io_opaque_link_skb(skb, uarg);
+				if (err) {
+					kfree_skb(skb);
+					goto error;
+				}
+			} else {
+				skb_zcopy_set(skb, uarg, &extra_uref);
+			}
 
 			if ((flags & MSG_CONFIRM) && !skb_prev)
 				skb_set_dst_pending_confirm(skb, 1);

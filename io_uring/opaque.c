@@ -2139,7 +2139,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 {
 	struct io_opaque_extent *extent;
 	struct io_opaque_backing *previous = NULL;
-	bool mapped = true, maio_pooled = true;
+	bool mapped = true, maio_pooled = true, pp_pooled = true;
 	u32 nr = 0;
 
 	if (store->chunk_pool) {
@@ -2156,10 +2156,12 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 				previous = extent->backing;
 				mapped &= extent->backing->area;
 				maio_pooled &= extent->backing->ref == IO_OPAQUE_REF_MAIO;
+				pp_pooled &= extent->backing->ref == IO_OPAQUE_REF_PP;
 			}
 			data->charge = charge;
 			data->mapped = data->nr && mapped;
 			data->maio_pooled = data->nr && maio_pooled;
+			data->pp_pooled = data->nr && pp_pooled;
 			return 0;
 		}
 		struct io_opaque_extent *next, *prev = NULL;
@@ -2192,6 +2194,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 			previous = extent->backing;
 			mapped &= extent->backing->area;
 			maio_pooled &= extent->backing->ref == IO_OPAQUE_REF_MAIO;
+			pp_pooled &= extent->backing->ref == IO_OPAQUE_REF_PP;
 			nr++;
 			prior = node;
 			node = node->next;
@@ -2218,6 +2221,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 		data->nr = nr;
 		data->mapped = nr && mapped;
 		data->maio_pooled = nr && maio_pooled;
+		data->pp_pooled = nr && pp_pooled;
 		return 0;
 	}
 	data->charge = 0;
@@ -8245,6 +8249,24 @@ static bool io_opaque_send_maio_refs(const struct io_opaque_req *op)
 	return op->data && op->data->maio_pooled;
 }
 
+static bool io_opaque_send_pp_refs(const struct io_opaque_req *op)
+{
+	if (!IS_ENABLED(CONFIG_PAGE_POOL) || op->store->maio)
+		return false;
+	if (op->send_flags & IORING_OPAQUE_SEND_VECTOR) {
+		u32 i;
+
+		if (!op->vec->pinned)
+			return false;
+		for (i = 0; i < op->vec->pinned; i++) {
+			if (!op->vec->pin[i]->pp_pooled)
+				return false;
+		}
+		return true;
+	}
+	return op->data && op->data->pp_pooled;
+}
+
 /* Pooled LAST admission pins under tables, validates outside it and
  * revalidates before detaching. Pins on failure belong to request cleanup,
  * since callers may own the socket and must not perform a final put there. */
@@ -8952,10 +8974,8 @@ static void io_opaque_ubuf_maio_defer_work(struct irq_work *work)
 
 static void io_opaque_ubuf_pool_destroy_sync(struct io_opaque_ubuf_pool *pool)
 {
-	if (pool->maio) {
-		irq_work_sync(&pool->maio_defer_work);
-		tasklet_kill(&pool->maio_defer_tasklet);
-	}
+	irq_work_sync(&pool->maio_defer_work);
+	tasklet_kill(&pool->maio_defer_tasklet);
 	if (pool->fixed) {
 		io_opaque_mag_destroy(&pool->magazines);
 		WARN_ON_ONCE(magazine_depot_destroy(&pool->depot));
@@ -9228,6 +9248,10 @@ static void io_opaque_ubuf_finish(struct io_opaque_ubuf *u)
 					      folio_page(u->folio[i], 0));
 			continue;
 		}
+		if (IS_ENABLED(CONFIG_PAGE_POOL) && (u->pp_mask & BIT(i))) {
+			io_opaque_pp_put(folio_page(u->folio[i], 0), 1);
+			continue;
+		}
 		if (!folio_batch_add(&fbatch, u->folio[i]))
 			folios_put(&fbatch);
 	}
@@ -9267,7 +9291,7 @@ void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool s
 		io_opaque_count(IO_OPAQUE_STAT_SEND_UBUF_COPIED, 1);
 	if (!refcount_dec_and_test(&uarg->refcnt))
 		return;
-	if (unlikely(u->maio_mask && (in_hardirq() || in_nmi()))) {
+	if (unlikely((u->maio_mask || u->pp_mask) && (in_hardirq() || in_nmi()))) {
 		struct io_opaque_ubuf_pool *pool = u->pool;
 
 		llist_add(&u->node, &pool->maio_deferred);
@@ -9318,7 +9342,7 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 	struct io_opaque_ubuf_pool *pool = NULL;
 	struct ubuf_info *cur = skb_zcopy(skb);
 	struct io_opaque_ubuf *u;
-	bool maio_refs = false;
+	bool maio_refs = false, pp_refs = false;
 	u8 flags = 0;
 
 	/* TCP passes the msg_ubuf of the send; a caller that is not a send passes none. */
@@ -9329,8 +9353,9 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 		pool = mub->pool;
 		flags = uarg->flags;
 		maio_refs = mub->maio_refs;
+		pp_refs = mub->pp_refs;
 	}
-	if (maio_refs && skb_shinfo(skb)->nr_frags && !skb_zcopy_managed(skb))
+	if ((maio_refs || pp_refs) && skb_shinfo(skb)->nr_frags && !skb_zcopy_managed(skb))
 		return -EEXIST;
 	if (cur) {
 		struct io_opaque_ubuf *cu;
@@ -9341,6 +9366,8 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 			return -EEXIST;
 		cu = container_of(cur, struct io_opaque_ubuf, uarg);
 		if (maio_refs && (!cu->pool || cu->pool != pool))
+			return -EEXIST;
+		if (pp_refs && !cu->pool)
 			return -EEXIST;
 		return 0;
 	}
@@ -9366,6 +9393,7 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 	refcount_set(&u->uarg.refcnt, 1);
 	u->nr = 0;
 	u->maio_mask = 0;
+	u->pp_mask = 0;
 	skb_zcopy_init(skb, &u->uarg);
 	io_opaque_count(IO_OPAQUE_STAT_SEND_MANAGED_SKBS, 1);
 	return 0;
@@ -9432,8 +9460,14 @@ static inline struct page *io_opaque_seg_page(const struct bio_vec *bv)
  * the skb first). Returns 0 with the bytes added, or -EMSGSIZE if the skb
  * cannot take any more, in which case TCP starts another when nothing was added.
  */
+enum io_opaque_sg_mode {
+	IO_OPAQUE_SG_FOLIO,
+	IO_OPAQUE_SG_MAIO,
+	IO_OPAQUE_SG_PP,
+};
+
 static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
-				      size_t length, bool maio_refs)
+				    size_t length, enum io_opaque_sg_mode mode)
 {
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	struct ubuf_info *uarg = skb_zcopy(skb);
@@ -9446,7 +9480,7 @@ static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 	struct page *held = NULL;
 	skb_frag_t *last = NULL;
 	struct io_opaque_ubuf *u;
-	bool use_maio;
+	bool use_maio, use_pp;
 	int ret = 0;
 
 	if (WARN_ON_ONCE(!uarg || uarg->type != UBUF_TYPE_IO_OPAQUE || !iov_iter_is_bvec(from)))
@@ -9462,7 +9496,8 @@ static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 		return spliced < 0 ? -EFAULT : 0;
 	}
 	u = container_of(uarg, struct io_opaque_ubuf, uarg);
-	use_maio = maio_refs && u->pool && u->pool->maio;
+	use_maio = mode == IO_OPAQUE_SG_MAIO && u->pool && u->pool->maio;
+	use_pp = IS_ENABLED(CONFIG_PAGE_POOL) && mode == IO_OPAQUE_SG_PP && u->pool;
 	if (!nr) {
 		shinfo->flags |= SKBFL_MANAGED_FRAG_REFS;
 	} else {
@@ -9509,6 +9544,9 @@ static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 					if (use_maio) {
 						io_zcrx_maio_page_get(u->pool->maio, page);
 						u->maio_mask |= BIT(u->nr);
+					} else if (use_pp) {
+						page_pool_ref_netmem(page_to_netmem(page));
+						u->pp_mask |= BIT(u->nr);
 					} else {
 						folio_get(folio);
 					}
@@ -9544,13 +9582,19 @@ static int __io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 static int io_opaque_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 				  size_t length)
 {
-	return __io_opaque_sg_from_iter(skb, from, length, false);
+	return __io_opaque_sg_from_iter(skb, from, length, IO_OPAQUE_SG_FOLIO);
 }
 
 static int io_opaque_sg_from_iter_maio(struct sk_buff *skb,
 				       struct iov_iter *from, size_t length)
 {
-	return __io_opaque_sg_from_iter(skb, from, length, true);
+	return __io_opaque_sg_from_iter(skb, from, length, IO_OPAQUE_SG_MAIO);
+}
+
+static int io_opaque_sg_from_iter_pp(struct sk_buff *skb,
+				     struct iov_iter *from, size_t length)
+{
+	return __io_opaque_sg_from_iter(skb, from, length, IO_OPAQUE_SG_PP);
 }
 
 /*
@@ -9569,6 +9613,8 @@ static int __init io_opaque_ubuf_init(void)
 {
 	BUILD_BUG_ON(MAX_SKB_FRAGS > U8_MAX);
 	BUILD_BUG_ON(sizeof_field(struct io_opaque_ubuf, maio_mask) * BITS_PER_BYTE <
+		     MAX_SKB_FRAGS);
+	BUILD_BUG_ON(sizeof_field(struct io_opaque_ubuf, pp_mask) * BITS_PER_BYTE <
 		     MAX_SKB_FRAGS);
 	/* A cache that failed leaves every send spliced. */
 	io_opaque_ubuf_cache = KMEM_CACHE(io_opaque_ubuf, 0);
@@ -9625,7 +9671,8 @@ bool io_opaque_send_direct(const struct sock *sk)
 }
 
 int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
-			    struct msghdr *msg, bool zero_copy, bool maio_refs)
+			    struct msghdr *msg, bool zero_copy, bool maio_refs,
+			    bool pp_refs)
 {
 	struct io_opaque_msg_ubuf mub;
 	int ret;
@@ -9638,10 +9685,13 @@ int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
 		mub.pool = READ_ONCE(store->ubuf_pool);
 		mub.exhausted = false;
 		mub.maio_refs = maio_refs && mub.pool && mub.pool->maio;
+		mub.pp_refs = IS_ENABLED(CONFIG_PAGE_POOL) && !mub.maio_refs &&
+			      mub.pool && pp_refs;
 		msg->msg_flags |= MSG_ZEROCOPY;
 		msg->msg_ubuf = &mub.uarg;
 		msg->sg_from_iter = mub.maio_refs ? io_opaque_sg_from_iter_maio :
-						    io_opaque_sg_from_iter;
+				    mub.pp_refs ? io_opaque_sg_from_iter_pp :
+						  io_opaque_sg_from_iter;
 		ret = tcp_sendmsg_locked(sk, msg, iov_iter_count(&msg->msg_iter));
 		if (ret == -ENOMEM && mub.exhausted) {
 			msg->msg_flags &= ~MSG_ZEROCOPY;
@@ -9766,11 +9816,13 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 	struct bio_vec inline_bv[DIV_ROUND_UP(65507, PAGE_SIZE) + 1], *bv = inline_bv;
 	struct sockaddr_in destination = op->destination;
 	struct msghdr msg = {};
+	struct io_opaque_msg_ubuf mub;
+	struct io_opaque_ubuf_pool *ubuf_pool;
 	struct io_opaque_extent *extent;
 	struct io_opaque_data *data;
 	struct io_opaque_slot *slot;
 	u32 nr = 0, capacity = ARRAY_SIZE(inline_bv);
-	bool copied = false;
+	bool copied = false, pp_managed = false;
 	int ret;
 
 	io_ring_submit_lock(req->ctx, issue_flags);
@@ -9849,8 +9901,27 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 	msg.msg_name = &destination;
 	msg.msg_namelen = sizeof(destination);
 	msg.msg_flags = MSG_NOSIGNAL | op->msg_flags;
-	if (!(READ_ONCE(op->store->send_ubuf_flags) & SKBFL_SHARED_FRAG))
-		msg.msg_flags |= MSG_SPLICE_PAGES;
+	ubuf_pool = READ_ONCE(op->store->ubuf_pool);
+	if (!(READ_ONCE(op->store->send_ubuf_flags) & SKBFL_SHARED_FRAG)) {
+		if (IS_ENABLED(CONFIG_PAGE_POOL) && !op->store->maio &&
+		    data->pp_pooled && ubuf_pool &&
+		    io_opaque_sends_managed(sock->sk)) {
+			mub.uarg = (struct ubuf_info) {
+				.type = UBUF_TYPE_IO_OPAQUE_MSG,
+				.flags = io_opaque_send_ubuf_flags(op->store),
+			};
+			mub.pool = ubuf_pool;
+			mub.exhausted = false;
+			mub.maio_refs = false;
+			mub.pp_refs = true;
+			msg.msg_flags |= MSG_ZEROCOPY;
+			msg.msg_ubuf = &mub.uarg;
+			msg.sg_from_iter = io_opaque_sg_from_iter_pp;
+			pp_managed = true;
+		} else {
+			msg.msg_flags |= MSG_SPLICE_PAGES;
+		}
+	}
 	if (issue_flags & IO_URING_F_NONBLOCK)
 		msg.msg_flags |= MSG_DONTWAIT;
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, op->length);
@@ -9861,6 +9932,19 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 	if (!ret) {
 		ret = udp_sendmsg_one_named(sock->sk, &msg,
 					    op->length - op->progress, &copied);
+		if (ret == -ENOMEM && pp_managed && mub.exhausted) {
+			msg.msg_flags &= ~MSG_ZEROCOPY;
+			msg.msg_flags |= MSG_SPLICE_PAGES;
+			msg.msg_ubuf = NULL;
+			msg.sg_from_iter = NULL;
+			iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr,
+				      op->length);
+			if (op->progress)
+				iov_iter_advance(&msg.msg_iter, op->progress);
+			ret = udp_sendmsg_one_named(sock->sk, &msg,
+						    op->length - op->progress,
+						    &copied);
+		}
 		if (trace_sock_send_length_enabled())
 			trace_sock_send_length(sock->sk, ret, 0);
 	}
@@ -10026,7 +10110,7 @@ again:
 		splice = io_opaque_send_splices(op);
 		if (splice && owned && io_opaque_sends_managed(sk)) {
 			const struct io_opaque_store *store = op->store;
-			bool maio_refs;
+			bool maio_refs, pp_refs;
 
 			/* The ubuf_info is whole: its type, no count, and the store's flags. */
 			mub.uarg = (struct ubuf_info) {
@@ -10037,13 +10121,17 @@ again:
 			mub.exhausted = false;
 			maio_refs = !op->suffix_length && mub.pool && mub.pool->maio &&
 				    io_opaque_send_maio_refs(op);
+			pp_refs = !op->suffix_length && !maio_refs && mub.pool &&
+				  io_opaque_send_pp_refs(op);
 			mub.maio_refs = maio_refs;
-			if (!maio_refs)
+			mub.pp_refs = pp_refs;
+			if (!maio_refs && !pp_refs)
 				io_opaque_send_mark_sent(op);
 			msg.msg_flags |= MSG_ZEROCOPY;
 			msg.msg_ubuf = &mub.uarg;
 			msg.sg_from_iter = maio_refs ? io_opaque_sg_from_iter_maio :
-						       io_opaque_sg_from_iter;
+					   pp_refs ? io_opaque_sg_from_iter_pp :
+						     io_opaque_sg_from_iter;
 		} else if (splice) {
 			io_opaque_send_mark_sent(op);
 			msg.msg_flags |= MSG_SPLICE_PAGES;

@@ -2723,6 +2723,8 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 	u32 remaining, done = 0, nr = 0;
 	bool zero_copy = true;
 	bool maio_refs = d->store->maio && d->store->ubuf_pool && d->store->ubuf_pool->maio;
+	bool pp_refs = IS_ENABLED(CONFIG_PAGE_POOL) && !d->store->maio &&
+		       d->store->ubuf_pool;
 	int ret;
 
 	/* Exclusive RX state is owner-local; never enter from io-wq. */
@@ -2779,6 +2781,8 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 		    extent->root->kind != IO_OPAQUE_RX_MAIO_POOL &&
 		    extent->root->kind != IO_OPAQUE_RX_MAIO_COPY)
 			maio_refs = false;
+		if (pp_refs && extent->root->kind != IO_OPAQUE_RX_POOL)
+			pp_refs = false;
 		bvec_set_page(&bv[nr++], extent->root->page, bytes,
 			      extent->offset + start);
 		done += bytes;
@@ -2805,7 +2809,8 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 		lock_sock(sk);
 		if (io_opaque_send_direct(sk)) {
 			ret = io_opaque_tcp_send_bvec(d->store, sk, &msg,
-						      zero_copy, maio_refs);
+						      zero_copy, maio_refs,
+						      pp_refs);
 			release_sock(sk);
 			goto sent;
 		}
