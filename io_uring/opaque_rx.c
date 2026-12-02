@@ -2085,12 +2085,20 @@ int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 	return 0;
 }
 
-static bool io_opaque_rx_maio_page(struct sk_buff *skb, struct page *page)
+static inline bool __io_opaque_rx_maio_page(struct page *page)
 {
 	page = compound_head(page);
-	return IS_ENABLED(CONFIG_PAGE_POOL) && skb->pp_recycle && page_pool_page_is_pp(page) &&
-		static_branch_unlikely(&page_pool_mem_providers) &&
+	return page_pool_page_is_pp(page) &&
 		io_zcrx_maio_pool_area_page(page);
+}
+
+static inline bool io_opaque_rx_maio_page(struct sk_buff *skb, struct page *page)
+{
+	if (!IS_ENABLED(CONFIG_PAGE_POOL) ||
+	    !static_branch_unlikely(&page_pool_mem_providers) ||
+	    !skb->pp_recycle)
+		return false;
+	return __io_opaque_rx_maio_page(page);
 }
 
 static bool io_opaque_rx_head_pool(struct sk_buff *skb, struct page *page)
@@ -2110,7 +2118,6 @@ static int io_opaque_rx_layout(struct io_opaque_rx *d, struct sk_buff *skb,
 			       u32 depth, u32 *visits)
 {
 	struct sk_buff *part;
-	u32 i;
 
 	if (depth > IO_OPAQUE_RX_DEPTH || ++*visits > IO_OPAQUE_RX_LAYOUT_VISITS)
 		return -E2BIG;
@@ -2119,14 +2126,19 @@ static int io_opaque_rx_layout(struct io_opaque_rx *d, struct sk_buff *skb,
 	*visits += skb_shinfo(skb)->nr_frags;
 	if (*visits > IO_OPAQUE_RX_LAYOUT_VISITS)
 		return -E2BIG;
-	/* Head-page return can reach the provider too, even when its bytes copy. */
-	if (!d->store->maio && skb->head_frag && skb->head &&
-	    io_opaque_rx_maio_page(skb, virt_to_head_page(skb->head)))
-		return -EOPNOTSUPP;
-	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
-		if (!d->store->maio &&
-		    io_opaque_rx_maio_page(skb, skb_frag_page(&skb_shinfo(skb)->frags[i])))
+	if (IS_ENABLED(CONFIG_PAGE_POOL) && !d->store->maio &&
+	    static_branch_unlikely(&page_pool_mem_providers) &&
+	    skb->pp_recycle) {
+		u32 i;
+
+		/* Head-page return can reach the provider too, even when its bytes copy. */
+		if (skb->head_frag && skb->head &&
+		    __io_opaque_rx_maio_page(virt_to_head_page(skb->head)))
 			return -EOPNOTSUPP;
+		for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
+			if (__io_opaque_rx_maio_page(skb_frag_page(&skb_shinfo(skb)->frags[i])))
+				return -EOPNOTSUPP;
+	}
 	skb_walk_frags(skb, part) {
 		int ret;
 
