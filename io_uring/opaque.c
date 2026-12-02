@@ -2135,6 +2135,12 @@ u64 io_opaque_vector_bytes(u32 nr)
  * reservation for the copy, and passes what is left of that as @reserved: the vector comes out
  * of it while it lasts.
  */
+/* The kind of reference a backing holds, or the kind that settles it if it is pending. */
+static enum io_opaque_ref io_opaque_backing_kind(const struct io_opaque_backing *backing)
+{
+	return backing->ref == IO_OPAQUE_REF_PENDING ? backing->want : backing->ref;
+}
+
 int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data, bool force,
 		     u64 *reserved)
 {
@@ -2151,13 +2157,15 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 				return -EIO;
 			for (extent = io_opaque_data_first(data); extent;
 			     extent = io_opaque_data_next(data, extent)) {
+				enum io_opaque_ref kind = io_opaque_backing_kind(extent->backing);
+
 				if (extent->backing != previous &&
 				    check_add_overflow(charge, extent->backing->charge, &charge))
 					return -EIO;
 				previous = extent->backing;
 				mapped &= extent->backing->area;
-				maio_pooled &= extent->backing->ref == IO_OPAQUE_REF_MAIO;
-				pp_pooled &= extent->backing->ref == IO_OPAQUE_REF_PP;
+				maio_pooled &= kind == IO_OPAQUE_REF_MAIO;
+				pp_pooled &= kind == IO_OPAQUE_REF_PP;
 			}
 			data->charge = charge;
 			data->mapped = data->nr && mapped;
@@ -2176,6 +2184,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 		while (node != &data->extents) {
 			unsigned long addr = (unsigned long)node;
 			unsigned long off;
+			enum io_opaque_ref kind;
 
 			if (nr >= store->nr_chunk_pool ||
 			    addr < base + offsetof(struct io_opaque_chunk, extent.list))
@@ -2193,9 +2202,10 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 			    check_add_overflow(charge, extent->backing->charge, &charge))
 				return -EIO;
 			previous = extent->backing;
+			kind = io_opaque_backing_kind(extent->backing);
 			mapped &= extent->backing->area;
-			maio_pooled &= extent->backing->ref == IO_OPAQUE_REF_MAIO;
-			pp_pooled &= extent->backing->ref == IO_OPAQUE_REF_PP;
+			maio_pooled &= kind == IO_OPAQUE_REF_MAIO;
+			pp_pooled &= kind == IO_OPAQUE_REF_PP;
 			nr++;
 			prior = node;
 			node = node->next;
@@ -4954,12 +4964,6 @@ static unsigned int io_opaque_hold_flags(enum io_opaque_hold hold)
 	return 0;
 }
 
-/* The kind of reference a backing holds, or the kind that settles it if it is pending. */
-static enum io_opaque_ref io_opaque_backing_kind(const struct io_opaque_backing *backing)
-{
-	return backing->ref == IO_OPAQUE_REF_PENDING ? backing->want : backing->ref;
-}
-
 /* Take a reference of the kind of @backing to its page. */
 static void io_opaque_ref_take(struct io_opaque_store *store, struct io_opaque_backing *backing)
 {
@@ -6854,14 +6858,17 @@ out:
 	return ret;
 }
 
-static int io_opaque_datagram_capture(struct sk_buff *skb, void *arg)
+struct io_opaque_dgram_ctx {
+	struct io_opaque_req *op;
+	struct io_opaque_stream capture;
+};
+
+static int io_opaque_datagram_capture(struct sk_buff *skb,
+				      struct io_opaque_dgram_ctx *dgram)
 {
-	struct io_opaque_req *op = arg;
+	struct io_opaque_req *op = dgram->op;
 	struct io_opaque_store *store = op->store;
-	struct io_opaque_stream capture = {
-		.store = store, .capture_registration = op->registration,
-		.decisions = RB_ROOT_CACHED,
-	};
+	struct io_opaque_stream *capture = &dgram->capture;
 	int ret;
 
 	op->length = udp_skb_len(skb);
@@ -6874,20 +6881,24 @@ static int io_opaque_datagram_capture(struct sk_buff *skb, void *arg)
 	ret = io_opaque_slot_reserve(op);
 	if (ret)
 		return ret;
-	INIT_LIST_HEAD(&capture.extents);
-	INIT_LIST_HEAD(&capture.reads);
+	INIT_LIST_HEAD(&capture->extents);
+	INIT_LIST_HEAD(&capture->reads);
+	capture->decisions = RB_ROOT_CACHED;
+	capture->next = 0;
+	capture->nr_pending = 0;
+	capture->call_entry = 0;
+	capture->in_call = !!capture->pending;
 	op->copied_bytes = 0;
-	/* Private builder: references settle now, never stolen from the queued skb. */
-	rb_link_node(&op->decision, NULL, &capture.decisions.rb_root.rb_node);
-	rb_insert_color_cached(&op->decision, &capture.decisions, true);
-	while (capture.next < op->length) {
-		ret = io_opaque_capture_part(&capture, skb, capture.next,
-					     op->length - capture.next, false, 0, true);
+	rb_link_node(&op->decision, NULL, &capture->decisions.rb_root.rb_node);
+	rb_insert_color_cached(&op->decision, &capture->decisions, true);
+	while (capture->next < op->length) {
+		ret = io_opaque_capture_part(capture, skb, capture->next,
+					     op->length - capture->next, false, 0, true);
 		if (ret <= 0) {
 			ret = ret ?: -ENODATA;
 			goto done;
 		}
-		capture.next += ret;
+		capture->next += ret;
 	}
 	if (op->data->length != op->length) {
 		ret = -ENODATA;
@@ -6898,13 +6909,16 @@ static int io_opaque_datagram_capture(struct sk_buff *skb, void *arg)
 		op->data->datagram = true;
 done:
 	RB_CLEAR_NODE(&op->decision);
-	io_opaque_block_retire(&capture);
+	io_opaque_block_retire(capture);
+	if (ret)
+		io_opaque_settle_call(capture, skb, 0, 0);
 	return ret;
 }
 
 static int io_opaque_datagram_build(struct sk_buff *skb, void *arg)
 {
-	struct io_opaque_req *op = arg;
+	struct io_opaque_dgram_ctx *dgram = arg;
+	struct io_opaque_req *op = dgram->op;
 	struct socket *sock __maybe_unused = sock_from_file(op->stream->file);
 	struct sockaddr_in peer = {
 		.sin_family = AF_INET,
@@ -6925,7 +6939,7 @@ static int io_opaque_datagram_build(struct sk_buff *skb, void *arg)
 	};
 	int ret;
 
-	ret = io_opaque_datagram_capture(skb, op);
+	ret = io_opaque_datagram_capture(skb, dgram);
 	if (ret)
 		return ret;
 	/* Socket lock is held, as for the mapped receive's address hook. */
@@ -6935,7 +6949,42 @@ static int io_opaque_datagram_build(struct sk_buff *skb, void *arg)
 	meta.peer_port = peer.sin_port;
 	meta.copied_bytes = op->copied_bytes;
 	meta.retained_bytes = op->length - op->copied_bytes;
-	return copy_struct_to_user(op->addr, op->metadata_size, &meta, sizeof(meta), NULL);
+	ret = copy_struct_to_user(op->addr, op->metadata_size, &meta, sizeof(meta), NULL);
+	if (ret)
+		io_opaque_settle_call(&dgram->capture, skb, 0, 0);
+	return ret;
+}
+
+static void io_opaque_datagram_settle(struct sk_buff *skb, void *arg, bool commit)
+{
+	struct io_opaque_dgram_ctx *dgram = arg;
+
+	io_opaque_settle_call(&dgram->capture, skb, 0,
+			      commit ? dgram->op->length : 0);
+}
+
+static noinline_for_stack int
+io_opaque_datagram_read_locked(struct io_opaque_req *op,
+			       struct io_opaque_stream *stream,
+			       struct socket *sock,
+			       struct udp_named_drops *drops)
+{
+	struct io_opaque_dgram_ctx dgram = {
+		.op = op,
+		.capture = {
+			.store = op->store,
+			.capture_registration = op->registration,
+			.pending = stream->pending,
+		},
+	};
+	int ret;
+
+	ret = udp_read_owned_named(sock->sk, &stream->owner,
+				   io_opaque_datagram_build,
+				   io_opaque_datagram_settle,
+				   &dgram, drops);
+	WARN_ON_ONCE(dgram.capture.nr_pending);
+	return ret;
 }
 
 static int io_opaque_datagram_recv(struct io_opaque_req *op)
@@ -6974,8 +7023,7 @@ static int io_opaque_datagram_recv(struct io_opaque_req *op)
 	    udp_sk(sock->sk)->encap_type)
 		ret = -EOPNOTSUPP;
 	else
-		ret = udp_read_owned_named(sock->sk, &stream->owner,
-					   io_opaque_datagram_build, op, &drops);
+		ret = io_opaque_datagram_read_locked(op, stream, sock, &drops);
 	release_sock(sock->sk);
 	set_active_memcg(old);
 	if (!ret)

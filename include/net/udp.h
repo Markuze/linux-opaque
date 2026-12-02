@@ -421,8 +421,9 @@ struct udp_named_drops {
 };
 
 int udp_read_owned_named(struct sock *sk, struct sock_rx_owner *owner,
-			 int (*build)(struct sk_buff *, void *), void *arg,
-			 struct udp_named_drops *drops);
+			 int (*build)(struct sk_buff *, void *),
+			 void (*settle)(struct sk_buff *, void *, bool),
+			 void *arg, struct udp_named_drops *drops);
 #endif
 INDIRECT_CALLABLE_DECLARE(int udp_recvmsg(struct sock *sk, struct msghdr *msg,
 					  size_t len, int flags));

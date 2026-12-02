@@ -2272,8 +2272,9 @@ bool udp_zcrx_commit_skb(struct sock *sk, struct sk_buff *skb)
 
 #ifdef CONFIG_SOCK_RX_OWNER
 int udp_read_owned_named(struct sock *sk, struct sock_rx_owner *owner,
-			 int (*build)(struct sk_buff *, void *), void *arg,
-			 struct udp_named_drops *drops)
+			 int (*build)(struct sk_buff *, void *),
+			 void (*settle)(struct sk_buff *, void *, bool),
+			 void *arg, struct udp_named_drops *drops)
 {
 	struct sk_buff_head *queue = &udp_sk(sk)->reader_queue;
 	struct sk_buff *skb;
@@ -2311,6 +2312,8 @@ again:
 	spin_lock_bh(&queue->lock);
 	if (skb_peek(queue) != skb || sk->sk_rx_owner != owner) {
 		spin_unlock_bh(&queue->lock);
+		if (!ret && settle)
+			settle(skb, arg, false);
 		consume_skb(skb);
 		return -EAGAIN;
 	}
@@ -2321,6 +2324,13 @@ again:
 		UDP_INC_STATS(sock_net(sk), UDP_MIB_INDATAGRAMS);
 		if (unlikely(READ_ONCE(udp_sk(sk)->peeking_with_offset)))
 			sk_peek_offset_bwd(sk, udp_skb_len(skb));
+		if (settle) {
+			bool can_steal = refcount_read(&skb->users) == 2 &&
+					 !skb_cloned(skb) &&
+					 !skb_has_shared_frag(skb);
+
+			settle(skb, arg, can_steal);
+		}
 	}
 	consume_skb(skb);
 	if (!ret) {
