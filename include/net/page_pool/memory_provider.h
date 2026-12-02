@@ -26,6 +26,11 @@ struct memory_provider_ops {
 	 * returns true, for netmem from net_mp_alloc_fallback().
 	 */
 	bool (*release_netmem)(struct page_pool *pool, netmem_ref netmem);
+	/* Optional bulk release: returns the number of fallback netmems packed
+	 * at the start of @netmems that the pool must unmap and free.
+	 */
+	u32 (*release_netmems)(struct page_pool *pool, netmem_ref *netmems,
+			       u32 nr);
 	int (*init)(struct page_pool *pool);
 	void (*destroy)(struct page_pool *pool);
 	int (*nl_fill)(void *mp_priv, struct sk_buff *rsp,
@@ -63,5 +68,15 @@ static inline void net_mp_netmem_place_in_cache(struct page_pool *pool,
 {
 	pool->alloc.cache[pool->alloc.count++] = netmem;
 }
+
+#ifdef CONFIG_PAGE_POOL
+void page_pool_put_unrefed_netmems(struct page_pool *pool, netmem_ref *netmems,
+				   u32 nr);
+#else
+static inline void page_pool_put_unrefed_netmems(struct page_pool *pool,
+						 netmem_ref *netmems, u32 nr)
+{
+}
+#endif
 
 #endif

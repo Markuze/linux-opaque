@@ -9,6 +9,7 @@
 #include <linux/skbuff.h>
 #include <linux/uaccess.h>
 #include <net/page_pool/helpers.h>
+#include <net/page_pool/memory_provider.h>
 #include <net/rps.h>
 #include <net/tcp.h>
 
@@ -258,7 +259,33 @@ io_opaque_rx_root_slot(struct io_opaque_rx *d, struct page *page,
 			     kind - IO_OPAQUE_RX_MAIO_PAGE];
 }
 
-static void io_opaque_rx_root_put(struct io_opaque_rx *d, struct io_opaque_rx_root *root)
+static void io_opaque_rx_pp_put_batch(netmem_ref *netmems, u32 nr)
+{
+	if (!IS_ENABLED(CONFIG_PAGE_POOL) || !nr)
+		return;
+	while (nr) {
+		struct page_pool *pp = netmem_get_pp(netmems[0]);
+		u32 same = 1, i;
+
+		for (i = 1; i < nr; i++) {
+			if (netmem_get_pp(netmems[i]) == pp) {
+				swap(netmems[same], netmems[i]);
+				same++;
+			}
+		}
+		page_pool_put_unrefed_netmems(pp, netmems, same);
+		nr -= same;
+		if (!nr)
+			break;
+		memmove(netmems, &netmems[same], nr * sizeof(*netmems));
+	}
+}
+
+static void io_opaque_rx_root_put_batch(struct io_opaque_rx *d,
+					struct io_opaque_rx_root *root,
+					struct page **maio_pages, u32 *nr_maio,
+					u32 max_maio, netmem_ref *pp_netmems,
+					u32 *nr_pp, u32 max_pp)
 {
 	if (WARN_ON_ONCE(!root->refs))
 		return;
@@ -283,8 +310,21 @@ static void io_opaque_rx_root_put(struct io_opaque_rx *d, struct io_opaque_rx_ro
 	case IO_OPAQUE_RX_POOL:
 		if (WARN_ON_ONCE(!IS_ENABLED(CONFIG_PAGE_POOL)))
 			break;
-		page_pool_put_netmem(netmem_get_pp(page_to_netmem(root->page)),
-				     page_to_netmem(root->page), -1, false);
+		if (pp_netmems) {
+			netmem_ref netmem = page_to_netmem(root->page);
+
+			if (!page_pool_unref_netmem(netmem, 1)) {
+				pp_netmems[(*nr_pp)++] = netmem;
+				if (*nr_pp == max_pp) {
+					io_opaque_rx_pp_put_batch(pp_netmems,
+								  *nr_pp);
+					*nr_pp = 0;
+				}
+			}
+		} else {
+			page_pool_put_netmem(netmem_get_pp(page_to_netmem(root->page)),
+					     page_to_netmem(root->page), -1, false);
+		}
 		d->page_puts++;
 		break;
 	case IO_OPAQUE_RX_PAGE:
@@ -299,7 +339,17 @@ static void io_opaque_rx_root_put(struct io_opaque_rx *d, struct io_opaque_rx_ro
 			zcrx_diag(zcrx_diag_ptr(d->store->maio), ROOT_COPY_PUT, 1);
 		else
 			zcrx_diag(zcrx_diag_ptr(d->store->maio), ROOT_POOL_PUT, 1);
-		io_zcrx_maio_page_put(d->store->maio, root->page);
+		if (maio_pages) {
+			maio_pages[(*nr_maio)++] = root->page;
+			if (*nr_maio == max_maio) {
+				io_zcrx_maio_page_put_batch(d->store->maio,
+							    maio_pages,
+							    *nr_maio);
+				*nr_maio = 0;
+			}
+		} else {
+			io_zcrx_maio_page_put(d->store->maio, root->page);
+		}
 		zcrx_diag_migrate_end(zcrx_diag_ptr(d->store->maio));
 		d->page_puts++;
 		break;
@@ -308,6 +358,11 @@ static void io_opaque_rx_root_put(struct io_opaque_rx *d, struct io_opaque_rx_ro
 	root->writable = false;
 	list_add(&root->free, &d->free_roots);
 	d->roots_free++;
+}
+
+static void io_opaque_rx_root_put(struct io_opaque_rx *d, struct io_opaque_rx_root *root)
+{
+	io_opaque_rx_root_put_batch(d, root, NULL, NULL, 0, NULL, NULL, 0);
 }
 
 static void io_opaque_rx_extent_put(struct io_opaque_rx *d,
@@ -322,10 +377,37 @@ static void io_opaque_rx_extent_put(struct io_opaque_rx *d,
 
 static void io_opaque_rx_extents_put(struct io_opaque_rx *d, struct list_head *head)
 {
+	union {
+		struct page *maio[32];
+		netmem_ref pp[32];
+	} batch;
 	struct io_opaque_rx_extent *extent, *next;
+	u32 nr_maio = 0, nr_pp = 0;
 
-	list_for_each_entry_safe(extent, next, head, link)
-		io_opaque_rx_extent_put(d, extent);
+	list_for_each_entry_safe(extent, next, head, link) {
+		list_del(&extent->link);
+		if (d->store->maio)
+			io_opaque_rx_root_put_batch(d, extent->root,
+						    batch.maio, &nr_maio,
+						    ARRAY_SIZE(batch.maio),
+						    NULL, NULL, 0);
+		else
+			io_opaque_rx_root_put_batch(d, extent->root,
+						    NULL, NULL, 0,
+						    batch.pp, &nr_pp,
+						    ARRAY_SIZE(batch.pp));
+		extent->root = NULL;
+		list_add(&extent->link, &d->free_extents);
+		d->extents_free++;
+	}
+	if (nr_maio) {
+		zcrx_diag_migrate_begin(zcrx_diag_ptr(d->store->maio));
+		io_zcrx_maio_page_put_batch(d->store->maio, batch.maio,
+					    nr_maio);
+		zcrx_diag_migrate_end(zcrx_diag_ptr(d->store->maio));
+	}
+	if (nr_pp)
+		io_opaque_rx_pp_put_batch(batch.pp, nr_pp);
 }
 
 static void io_opaque_rx_object_put(struct io_opaque_rx *d,

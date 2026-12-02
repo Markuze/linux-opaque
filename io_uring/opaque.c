@@ -25,6 +25,7 @@
 #include <linux/workqueue.h>
 #include <net/hotdata.h>
 #include <net/page_pool/helpers.h>
+#include <net/page_pool/memory_provider.h>
 #include <net/rps.h>
 #include <net/tcp.h>
 #include <net/udp.h>
@@ -9260,25 +9261,56 @@ static void io_opaque_ubuf_pool_close(struct io_opaque_ubuf_pool *pool)
 		io_opaque_ubuf_pool_destroy_sync(pool);
 }
 
+static void io_opaque_pp_put_batch(netmem_ref *netmems, u32 nr)
+{
+	if (!IS_ENABLED(CONFIG_PAGE_POOL) || !nr)
+		return;
+	while (nr) {
+		struct page_pool *pp = netmem_get_pp(netmems[0]);
+		u32 same = 1, i;
+
+		for (i = 1; i < nr; i++) {
+			if (netmem_get_pp(netmems[i]) == pp) {
+				swap(netmems[same], netmems[i]);
+				same++;
+			}
+		}
+		page_pool_put_unrefed_netmems(pp, netmems, same);
+		nr -= same;
+		if (!nr)
+			break;
+		memmove(netmems, &netmems[same], nr * sizeof(*netmems));
+	}
+}
+
 static void io_opaque_ubuf_finish(struct io_opaque_ubuf *u)
 {
+	struct page *maio_pages[MAX_SKB_FRAGS];
+	netmem_ref pp_netmems[MAX_SKB_FRAGS];
 	struct folio_batch fbatch;
-	unsigned int i;
+	unsigned int i, nr_maio = 0, nr_pp = 0;
 
 	folio_batch_init(&fbatch);
 	for (i = 0; i < u->nr; i++) {
 		if (u->maio_mask & BIT(i)) {
-			io_zcrx_maio_page_put(u->pool->maio,
-					      folio_page(u->folio[i], 0));
+			maio_pages[nr_maio++] = folio_page(u->folio[i], 0);
 			continue;
 		}
 		if (IS_ENABLED(CONFIG_PAGE_POOL) && (u->pp_mask & BIT(i))) {
-			io_opaque_pp_put(folio_page(u->folio[i], 0), 1);
+			netmem_ref netmem =
+				page_to_netmem(folio_page(u->folio[i], 0));
+
+			if (!page_pool_unref_netmem(netmem, 1))
+				pp_netmems[nr_pp++] = netmem;
 			continue;
 		}
 		if (!folio_batch_add(&fbatch, u->folio[i]))
 			folios_put(&fbatch);
 	}
+	if (nr_maio)
+		io_zcrx_maio_page_put_batch(u->pool->maio, maio_pages, nr_maio);
+	if (nr_pp)
+		io_opaque_pp_put_batch(pp_netmems, nr_pp);
 	if (fbatch.nr == 1)
 		folio_put(fbatch.folios[0]);
 	else if (fbatch.nr > 1)

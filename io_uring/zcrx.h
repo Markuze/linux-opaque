@@ -359,6 +359,8 @@ void io_zcrx_kmem_close(struct io_zcrx_area *area);
 int io_zcrx_kmem_map(struct io_zcrx_ifq *ifq, struct device *dev);
 void io_zcrx_kmem_unmap(struct io_zcrx_ifq *ifq, struct io_zcrx_area *area);
 void io_zcrx_kmem_return_slot(struct io_zcrx_area *area, u32 idx);
+void io_zcrx_kmem_return_slots(struct io_zcrx_area *area, const u32 *idxs,
+			       u32 nr);
 void io_zcrx_kmem_park_slot(struct page_pool *pp, struct io_zcrx_area *area,
 			    u32 idx);
 int io_zcrx_maio_gc_quarantine_begin(struct io_zcrx_ifq *ifq,
@@ -383,6 +385,8 @@ bool io_zcrx_kmem_lookup(const struct io_zcrx_area *area,
 			 const struct page *page, u32 *slot);
 netmem_ref io_pp_maio_alloc_netmems(struct page_pool *pp, gfp_t gfp);
 bool io_pp_maio_release_netmem(struct page_pool *pp, netmem_ref netmem);
+u32 io_pp_maio_release_netmems(struct page_pool *pp, netmem_ref *netmems,
+			       u32 nr);
 int io_pp_maio_init(struct page_pool *pp);
 
 /*
@@ -393,8 +397,27 @@ struct io_zcrx_ifq *io_zcrx_maio_get(struct io_ring_ctx *ctx, u32 zcrx_id);
 void io_zcrx_maio_put(struct io_zcrx_ifq *ifq);
 bool io_zcrx_maio_page_off(struct io_zcrx_ifq *ifq, struct page *page,
 			   u64 *area_off);
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
 void io_zcrx_maio_page_get(struct io_zcrx_ifq *ifq, struct page *page);
 void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq, struct page *page);
+#else
+void __io_zcrx_maio_page_put_last(struct io_zcrx_ifq *ifq, struct page *page);
+
+static inline void io_zcrx_maio_page_get(struct io_zcrx_ifq *ifq,
+					 struct page *page)
+{
+	page_pool_ref_netmem(page_to_netmem(page));
+}
+
+static inline void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq,
+					 struct page *page)
+{
+	if (!page_pool_unref_netmem(page_to_netmem(page), 1))
+		__io_zcrx_maio_page_put_last(ifq, page);
+}
+#endif
+void io_zcrx_maio_page_put_batch(struct io_zcrx_ifq *ifq, struct page **pages,
+				 u32 nr);
 struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq, u64 *area_off);
 bool io_zcrx_maio_page_owned(struct io_zcrx_ifq *ifq, struct page *page);
 bool io_zcrx_maio_pool_area_page(struct page *page);
@@ -423,6 +446,11 @@ static inline void io_zcrx_maio_page_get(struct io_zcrx_ifq *ifq,
 
 static inline void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq,
 					 struct page *page)
+{
+}
+
+static inline void io_zcrx_maio_page_put_batch(struct io_zcrx_ifq *ifq,
+					       struct page **pages, u32 nr)
 {
 }
 

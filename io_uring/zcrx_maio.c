@@ -976,6 +976,134 @@ void io_zcrx_kmem_return_slot(struct io_zcrx_area *area, u32 idx)
 		zcrx_diag_do(maio_diag(kmem), RETURN_PAGE_PUT, put_page(page));
 }
 
+static u32 io_zcrx_slot_fast_publish_batch(struct io_zcrx_area *area,
+					   const u32 *idxs, u32 nr, u32 *slow)
+{
+	struct io_zcrx_kmem *kmem = area->kmem;
+	struct io_zcrx_slot_cpu *local;
+	struct io_zcrx_slot_cache *cache;
+	bool irq = in_serving_softirq();
+	u32 i, nr_slow = 0, published = 0;
+	u64 seq;
+
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) || IS_ENABLED(CONFIG_GENERIC_ATOMIC64) ||
+	    in_hardirq() || in_nmi()) {
+		io_zcrx_slot_stat(IO_ZCRX_S_CONTEXT, nr);
+		zcrx_diag(maio_diag(kmem), FAST_CONTEXT, 0);
+		memcpy(slow, idxs, nr * sizeof(*idxs));
+		return nr;
+	}
+	rcu_read_lock();
+	if (irq) {
+		local_lock_nested_bh(&kmem->cpu->irq_lock);
+		zcrx_diag(maio_diag(kmem), FAST_IRQ_LOCK, 0);
+	} else {
+		local_bh_disable();
+		zcrx_diag(maio_diag(kmem), FAST_BH_DISABLE, 0);
+		local_lock(&kmem->cpu->task_lock);
+		zcrx_diag(maio_diag(kmem), FAST_TASK_LOCK, 0);
+	}
+	local = this_cpu_ptr(kmem->cpu);
+	cache = irq ? &local->irq : &local->task;
+	if (!io_zcrx_slot_op_begin(kmem, cache, &seq, false)) {
+		memcpy(slow, idxs, nr * sizeof(*idxs));
+		nr_slow = nr;
+		goto out;
+	}
+	for (i = 0; i < nr; i++) {
+		u32 idx = idxs[i];
+		struct page *page = area->mem.pages[idx];
+
+		if (unlikely(zcrx_diag_read(maio_diag(kmem), RETURN_CLOSED_READ,
+					    READ_ONCE(kmem->closed)) ||
+			     zcrx_diag_read(maio_diag(kmem), RETURN_OWNER_READ,
+					    READ_ONCE(kmem->gc_slots[idx].owner)) ||
+			     !page_pool_page_is_quiet(page))) {
+			slow[nr_slow++] = idx;
+			continue;
+		}
+		if (zcrx_diag_cas(maio_diag(kmem), FAST_RETURN_CAS, cmpxchg,
+				  &kmem->state[idx], IO_ZCRX_KSLOT_OWNED,
+				  IO_ZCRX_KSLOT_RETURNING) != IO_ZCRX_KSLOT_OWNED) {
+			slow[nr_slow++] = idx;
+			continue;
+		}
+		if (unlikely(zcrx_diag_read(maio_diag(kmem), FAST_CLOSED_READ,
+					    READ_ONCE(kmem->closed)) ||
+			     zcrx_diag_read(maio_diag(kmem), FAST_OWNER_READ,
+					    READ_ONCE(kmem->gc_slots[idx].owner)) ||
+			     !page_pool_page_is_quiet(page))) {
+			zcrx_diag_do(maio_diag(kmem), FAST_UNRESERVE,
+				     /* End reservation before any GC claim acquires OWNED. */
+				     smp_store_release(&kmem->state[idx],
+						       IO_ZCRX_KSLOT_OWNED));
+			slow[nr_slow++] = idx;
+			continue;
+		}
+		io_zcrx_stock_set(kmem, idx);
+		io_zcrx_gc_recycled(area, idx);
+		zcrx_diag_do(maio_diag(kmem), FAST_FREE_PUBLISH,
+			     /* Epoch and stock update precede FREE acquisition. */
+			     smp_store_release(&kmem->state[idx],
+					       IO_ZCRX_KSLOT_FREE));
+		io_zcrx_cache_return(kmem, cache, idx);
+		published++;
+	}
+	if (published) {
+		zcrx_diag_do(maio_diag(kmem), FAST_PUBLISH_WRITE,
+			     WRITE_ONCE(cache->published,
+					zcrx_diag_read(maio_diag(kmem),
+						       FAST_PUBLISH_READ,
+						       READ_ONCE(cache->published)) +
+					published));
+	}
+	zcrx_diag_do(maio_diag(kmem), FAST_SEQ_EVEN,
+		     atomic64_set_release(&cache->publish_seq, seq + 2));
+out:
+	if (irq) {
+		zcrx_diag(maio_diag(kmem), FAST_IRQ_UNLOCK, 0);
+		local_unlock_nested_bh(&kmem->cpu->irq_lock);
+	} else {
+		zcrx_diag(maio_diag(kmem), FAST_TASK_UNLOCK, 0);
+		local_unlock(&kmem->cpu->task_lock);
+		zcrx_diag(maio_diag(kmem), FAST_BH_ENABLE, 0);
+		local_bh_enable();
+	}
+	rcu_read_unlock();
+	return nr_slow;
+}
+
+void io_zcrx_kmem_return_slots(struct io_zcrx_area *area, const u32 *idxs,
+			       u32 nr)
+{
+	u32 slow[32];
+	u32 pos = 0;
+
+	if (!nr)
+		return;
+	if (nr == 1) {
+		io_zcrx_kmem_return_slot(area, idxs[0]);
+		return;
+	}
+	while (pos < nr) {
+		u32 chunk = min_t(u32, nr - pos, ARRAY_SIZE(slow));
+		u32 nr_slow, published, i;
+
+		nr_slow = io_zcrx_slot_fast_publish_batch(area, &idxs[pos],
+							  chunk, slow);
+		published = chunk - nr_slow;
+		if (published) {
+			io_zcrx_slot_stat(IO_ZCRX_S_RETURN, published);
+			io_zcrx_slot_stat(IO_ZCRX_S_QUIET, published);
+			zcrx_diag(area_diag(area), RETURN, published);
+			zcrx_diag(area_diag(area), RETURN_FAST_QUIET, published);
+		}
+		for (i = 0; i < nr_slow; i++)
+			io_zcrx_kmem_return_slot(area, slow[i]);
+		pos += chunk;
+	}
+}
+
 /**
  * io_zcrx_kmem_close() - release the pages of an instance without users
  * @area:	the area of a MAIO instance
@@ -2156,6 +2284,46 @@ bool io_pp_maio_release_netmem(struct page_pool *pp, netmem_ref netmem)
 	return false;
 }
 
+u32 io_pp_maio_release_netmems(struct page_pool *pp, netmem_ref *netmems, u32 nr)
+{
+	struct io_zcrx_ifq *ifq = io_pp_to_ifq(pp);
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	u32 idxs[32];
+	u32 i, nr_area = 0, nr_fb = 0;
+
+	io_zcrx_diag_pool(pp, ifq, ZD_RELEASE_CALLBACK, ZD_EVENT, nr);
+	for (i = 0; i < nr; i++) {
+		netmem_ref netmem = netmems[i];
+		struct page *page;
+		u32 idx;
+
+		if (WARN_ON_ONCE(netmem_is_net_iov(netmem)))
+			continue;
+		page = netmem_to_page(netmem);
+		if (!io_zcrx_kmem_lookup(area, page, &idx)) {
+			io_zcrx_diag_pool(pp, ifq, ZD_RELEASE_FALLBACK,
+					  ZD_EVENT, 1);
+			netmems[nr_fb++] = netmem;
+			continue;
+		}
+		net_mp_page_clear_page_pool(page);
+		idxs[nr_area++] = idx;
+		if (nr_area == ARRAY_SIZE(idxs)) {
+			io_zcrx_slot_stat(IO_ZCRX_S_POOL_RELEASE, nr_area);
+			io_zcrx_diag_pool(pp, ifq, ZD_RELEASE_AREA,
+					  ZD_EVENT, nr_area);
+			io_zcrx_kmem_return_slots(area, idxs, nr_area);
+			nr_area = 0;
+		}
+	}
+	if (nr_area) {
+		io_zcrx_slot_stat(IO_ZCRX_S_POOL_RELEASE, nr_area);
+		io_zcrx_diag_pool(pp, ifq, ZD_RELEASE_AREA, ZD_EVENT, nr_area);
+		io_zcrx_kmem_return_slots(area, idxs, nr_area);
+	}
+	return nr_fb;
+}
+
 int io_pp_maio_init(struct page_pool *pp)
 {
 	struct io_zcrx_ifq *ifq = io_pp_to_ifq(pp);
@@ -2265,22 +2433,12 @@ bool io_zcrx_maio_page_off(struct io_zcrx_ifq *ifq, struct page *page,
  * The caller must already hold a pool reference or know that the page is
  * owned. The function runs in any context.
  */
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
 void io_zcrx_maio_page_get(struct io_zcrx_ifq *ifq, struct page *page)
 {
 	zcrx_diag_do(zcrx_diag_ptr(ifq), PAGE_GET, page_pool_ref_netmem(page_to_netmem(page)));
 }
 
-/**
- * io_zcrx_maio_page_put() - drop a pool reference to an area page
- * @ifq:	a MAIO instance
- * @page:	a page of the area
- *
- * The last reference returns the page to its pool. A copy page has no pool,
- * and it returns to the FREE stock of the area. A page that an outsider still
- * references waits in limbo until the outsider is gone. The function runs in
- * any context in which the caller holds neither ->alloc_lock nor the lock of
- * the refill ring.
- */
 void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq, struct page *page)
 {
 	netmem_ref netmem = page_to_netmem(page);
@@ -2303,6 +2461,86 @@ void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq, struct page *page)
 		io_zcrx_slot_stat(IO_ZCRX_S_COPY_LAST, 1);
 		zcrx_diag(zcrx_diag_ptr(ifq), COPY_RETURN_LAST, 1);
 		io_zcrx_kmem_return_slot(area, idx);
+	}
+}
+#else
+void __io_zcrx_maio_page_put_last(struct io_zcrx_ifq *ifq, struct page *page)
+{
+	netmem_ref netmem = page_to_netmem(page);
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	struct page_pool *pp = netmem_get_pp(netmem);
+	u32 idx;
+
+	if (pp) {
+		page_pool_put_unrefed_netmem(pp, netmem, -1, false);
+		return;
+	}
+	if (!WARN_ON_ONCE(!io_zcrx_kmem_lookup(area, page, &idx))) {
+		io_zcrx_slot_stat(IO_ZCRX_S_COPY_LAST, 1);
+		io_zcrx_kmem_return_slot(area, idx);
+	}
+}
+#endif
+
+void io_zcrx_maio_page_put_batch(struct io_zcrx_ifq *ifq, struct page **pages,
+				 u32 nr)
+{
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	netmem_ref pp_batch[32];
+	u32 copy_idxs[32];
+	u32 pos = 0;
+
+	if (!nr)
+		return;
+	if (nr == 1) {
+		io_zcrx_maio_page_put(ifq, pages[0]);
+		return;
+	}
+	while (pos < nr) {
+		u32 chunk = min_t(u32, nr - pos, ARRAY_SIZE(pp_batch));
+		u32 nr_pp = 0, nr_copy = 0, i;
+
+		for (i = 0; i < chunk; i++) {
+			struct page *page = pages[pos + i];
+			netmem_ref netmem = page_to_netmem(page);
+			struct page_pool *pp;
+			u32 idx;
+
+			if (zcrx_diag_read(zcrx_diag_ptr(ifq), PAGE_PUT,
+					   page_pool_unref_netmem(netmem, 1)))
+				continue;
+			pp = netmem_get_pp(netmem);
+			if (pp) {
+				zcrx_diag(zcrx_diag_ptr(ifq), PAGE_PUT_POOL, 1);
+				pp_batch[nr_pp++] = netmem;
+				continue;
+			}
+			if (!WARN_ON_ONCE(!io_zcrx_kmem_lookup(area, page, &idx))) {
+				io_zcrx_slot_stat(IO_ZCRX_S_COPY_LAST, 1);
+				zcrx_diag(zcrx_diag_ptr(ifq), COPY_RETURN_LAST, 1);
+				copy_idxs[nr_copy++] = idx;
+			}
+		}
+		if (nr_copy)
+			io_zcrx_kmem_return_slots(area, copy_idxs, nr_copy);
+		while (nr_pp) {
+			struct page_pool *pp = netmem_get_pp(pp_batch[0]);
+			u32 same = 1;
+
+			for (i = 1; i < nr_pp; i++) {
+				if (netmem_get_pp(pp_batch[i]) == pp) {
+					swap(pp_batch[same], pp_batch[i]);
+					same++;
+				}
+			}
+			page_pool_put_unrefed_netmems(pp, pp_batch, same);
+			nr_pp -= same;
+			if (!nr_pp)
+				break;
+			memmove(pp_batch, &pp_batch[same],
+				nr_pp * sizeof(*pp_batch));
+		}
+		pos += chunk;
 	}
 }
 

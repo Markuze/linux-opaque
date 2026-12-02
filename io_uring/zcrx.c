@@ -1843,6 +1843,7 @@ static const struct memory_provider_ops io_uring_pp_zc_ops = {
 const struct memory_provider_ops io_uring_pp_maio_ops = {
 	.alloc_netmems		= io_pp_maio_alloc_netmems,
 	.release_netmem		= io_pp_maio_release_netmem,
+	.release_netmems	= io_pp_maio_release_netmems,
 	.init			= io_pp_maio_init,
 	.destroy		= io_pp_zc_destroy,
 	.nl_fill		= io_pp_nl_fill,
@@ -1873,17 +1874,55 @@ static unsigned int zcrx_parse_rq(struct io_zcrx_slot *slots, unsigned int nr,
 
 static void zcrx_return_buffers(struct io_zcrx_slot *slots, unsigned int nr)
 {
-	unsigned i;
+	netmem_ref pp_batch[ZCRX_FLUSH_BATCH];
+	u32 copy_idxs[ZCRX_FLUSH_BATCH];
+	struct io_zcrx_area *copy_area = NULL;
+	unsigned int i, nr_pp = 0, nr_copy = 0;
 
 	for (i = 0; i < nr; i++) {
 		struct io_zcrx_slot slot = slots[i];
 		netmem_ref netmem = io_zcrx_slot_netmem(slot);
+		struct page_pool *pp;
 
 		if (!io_zcrx_put_uref(slot, 1))
 			continue;
 		if (!page_pool_unref_and_test(netmem))
 			continue;
-		io_zcrx_return_slot(slot);
+		zcrx_diag(zcrx_diag_ptr(slot.area->ifq), RAW_RETURN, 1);
+		pp = netmem_get_pp(netmem);
+		if (pp) {
+			pp_batch[nr_pp++] = netmem;
+			continue;
+		}
+		if (slot.area->mem.is_kernel) {
+			if (copy_area && copy_area != slot.area) {
+				io_zcrx_kmem_return_slots(copy_area, copy_idxs,
+							  nr_copy);
+				nr_copy = 0;
+			}
+			copy_area = slot.area;
+			copy_idxs[nr_copy++] = slot.idx;
+			continue;
+		}
+		io_zcrx_return_slot_freelist(slot);
+	}
+	if (nr_copy)
+		io_zcrx_kmem_return_slots(copy_area, copy_idxs, nr_copy);
+	while (nr_pp) {
+		struct page_pool *pp = netmem_get_pp(pp_batch[0]);
+		unsigned int same = 1;
+
+		for (i = 1; i < nr_pp; i++) {
+			if (netmem_get_pp(pp_batch[i]) == pp) {
+				swap(pp_batch[same], pp_batch[i]);
+				same++;
+			}
+		}
+		page_pool_put_unrefed_netmems(pp, pp_batch, same);
+		nr_pp -= same;
+		if (!nr_pp)
+			break;
+		memmove(pp_batch, &pp_batch[same], nr_pp * sizeof(*pp_batch));
 	}
 }
 

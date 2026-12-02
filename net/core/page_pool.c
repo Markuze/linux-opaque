@@ -283,6 +283,35 @@ static bool page_pool_recycle_in_mag(struct page_pool *pool, netmem_ref netmem)
 	return ret;
 }
 
+static u32 page_pool_recycle_in_mag_batch(struct page_pool *pool,
+					  netmem_ref *netmems, u32 nr)
+{
+	struct page_pool_mag_cpu *pcp;
+	bool in_softirq;
+	u32 i, spill = 0;
+
+	if (unlikely(!pool->mag || READ_ONCE(pool->mag_off)))
+		return nr;
+	in_softirq = page_pool_mag_lock(pool);
+	pcp = this_cpu_ptr(pool->mag);
+	/* Recheck under the local lock so a flush cannot miss a late return. */
+	if (likely(!READ_ONCE(pool->mag_off))) {
+		for (i = 0; i < nr; i++) {
+			if (!magazine_give(&pcp->user,
+					   (__force unsigned long)netmems[i]))
+				netmems[spill++] = netmems[i];
+		}
+		if (nr - spill)
+			recycle_stat_add(pool, mag, nr - spill);
+		if (spill)
+			recycle_stat_add(pool, mag_spill, spill);
+	} else {
+		spill = nr;
+	}
+	page_pool_mag_unlock(pool, in_softirq);
+	return spill;
+}
+
 static noinline netmem_ref page_pool_mag_refill(struct page_pool *pool, int pref_nid)
 {
 	struct page_pool_mag_cpu *pcp;
@@ -313,12 +342,13 @@ static noinline netmem_ref page_pool_mag_refill(struct page_pool *pool, int pref
 
 /* At most two local magazines: copy under local protection, release outside. */
 static unsigned int page_pool_mag_drain_local(struct page_pool_mag_cpu *pcp,
-					       netmem_ref *pages)
+					      netmem_ref *pages,
+					      unsigned int max)
 {
 	unsigned long word;
 	unsigned int n = 0;
 
-	while (magazine_take_local(&pcp->user, &word))
+	while (n < max && magazine_take_local(&pcp->user, &word))
 		pages[n++] = (__force netmem_ref)word;
 	return n;
 }
@@ -334,28 +364,32 @@ static void page_pool_mag_flush_work(struct work_struct *work)
 {
 	struct page_pool_mag_cpu *pcp = container_of(work, struct page_pool_mag_cpu, flush);
 	struct page_pool *pool = pcp->pool;
-	netmem_ref pages[2 * PP_MAG_SIZE];
+	netmem_ref pages[32];
 	unsigned int n;
 	bool in_softirq;
 
-	in_softirq = page_pool_mag_lock(pool);
-	n = page_pool_mag_drain_local(pcp, pages);
-	page_pool_mag_unlock(pool, in_softirq);
-	page_pool_mag_release_pages(pool, pages, n);
+	do {
+		in_softirq = page_pool_mag_lock(pool);
+		n = page_pool_mag_drain_local(pcp, pages, ARRAY_SIZE(pages));
+		page_pool_mag_unlock(pool, in_softirq);
+		page_pool_mag_release_pages(pool, pages, n);
+	} while (n == ARRAY_SIZE(pages));
 }
 
 void page_pool_mag_cpu_dead(struct page_pool *pool, unsigned int cpu)
 {
 	struct page_pool_mag_cpu *pcp;
-	netmem_ref pages[2 * PP_MAG_SIZE];
+	netmem_ref pages[32];
 	unsigned int n;
 
 	if (!pool->mag)
 		return;
 	pcp = per_cpu_ptr(pool->mag, cpu);
 	/* CPUHP dead state serializes against the offline CPU's local pair. */
-	n = page_pool_mag_drain_local(pcp, pages);
-	page_pool_mag_release_pages(pool, pages, n);
+	do {
+		n = page_pool_mag_drain_local(pcp, pages, ARRAY_SIZE(pages));
+		page_pool_mag_release_pages(pool, pages, n);
+	} while (n == ARRAY_SIZE(pages));
 }
 
 static void page_pool_mag_flush_all(struct page_pool *pool)
@@ -1238,6 +1272,75 @@ void page_pool_put_unrefed_netmem(struct page_pool *pool, netmem_ref netmem,
 	}
 }
 EXPORT_SYMBOL(page_pool_put_unrefed_netmem);
+
+static void page_pool_return_netmems(struct page_pool *pool,
+				     netmem_ref *netmems, u32 nr)
+{
+	u32 i;
+
+	if (static_branch_unlikely(&page_pool_mem_providers) &&
+	    pool->mp_ops && pool->mp_ops->release_netmems &&
+	    !trace_page_pool_state_release_enabled()) {
+		u32 nr_fb = pool->mp_ops->release_netmems(pool, netmems, nr);
+
+		for (i = 0; i < nr_fb; i++)
+			__page_pool_release_netmem_dma(pool, netmems[i]);
+		/* This may release the last inflight pages; do not touch pool after. */
+		atomic_add_return_relaxed(nr, &pool->pages_state_release_cnt);
+		for (i = 0; i < nr_fb; i++) {
+			page_pool_clear_pp_info(netmems[i]);
+			put_page(netmem_to_page(netmems[i]));
+		}
+		return;
+	}
+
+	for (i = 0; i < nr; i++)
+		page_pool_return_netmem(pool, netmems[i]);
+}
+
+void page_pool_put_unrefed_netmems(struct page_pool *pool, netmem_ref *netmems,
+				   u32 nr)
+{
+	bool allow_direct, in_softirq;
+	u32 i, nr_rec = 0, nr_spill;
+
+	if (!nr)
+		return;
+	if (nr == 1) {
+		page_pool_put_unrefed_netmem(pool, netmems[0], -1, false);
+		return;
+	}
+
+	allow_direct = page_pool_napi_local(pool);
+	for (i = 0; i < nr; i++) {
+		netmem_ref netmem = __page_pool_put_page(pool, netmems[i], -1,
+							 allow_direct);
+
+		if (netmem)
+			netmems[nr_rec++] = netmem;
+	}
+	if (!nr_rec)
+		return;
+
+	nr_spill = page_pool_recycle_in_mag_batch(pool, netmems, nr_rec);
+	if (!nr_spill)
+		return;
+
+	in_softirq = page_pool_producer_lock(pool);
+	for (i = 0; i < nr_spill; i++) {
+		if (__ptr_ring_produce(&pool->ring, (__force void *)netmems[i])) {
+			recycle_stat_add(pool, ring_full, nr_spill - i);
+			break;
+		}
+	}
+	if (i)
+		recycle_stat_add(pool, ring, i);
+	page_pool_producer_unlock(pool, in_softirq);
+
+	if (i < nr_spill)
+		page_pool_return_netmems(pool, &netmems[i], nr_spill - i);
+}
+EXPORT_SYMBOL(page_pool_put_unrefed_netmems);
 
 void page_pool_put_unrefed_page(struct page_pool *pool, struct page *page,
 				unsigned int dma_sync_size, bool allow_direct)
