@@ -2790,10 +2790,10 @@ retry:
 		goto unlock;
 	}
 	off = -1;
-	memset(udp, 0, sizeof(*udp));
 	skb = __skb_recv_udp(sk, MSG_PEEK | MSG_DONTWAIT, &off, &ret);
 	if (!skb)
 		goto unlock;
+	memset(udp, 0, sizeof(*udp));
 	if (!io_zcrx_udp_readable(skb)) {
 		io_zcrx_udp_drop(ifq, sk, skb, IO_ZCRX_UDP_UNSUPPORTED);
 		goto next;
@@ -2863,6 +2863,14 @@ int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq, struct soc
 				      MSG_DONTWAIT);
 	if (ret)
 		return ret;
+	if (!access_ok((void __user *)metadata, sizeof(struct io_uring_zcrx_dgram)))
+		return -EFAULT;
+	if (skb_queue_empty_lockless(&sk->sk_receive_queue) &&
+	    skb_queue_empty_lockless(&udp_sk(sk)->reader_queue) &&
+	    !READ_ONCE(sk->sk_err) && !sock_rx_owned(sk) &&
+	    !READ_ONCE(sk->sk_user_data) && !udp_sk(sk)->encap_type &&
+	    READ_ONCE(ifq->netdev))
+		return -EAGAIN;
 	ret = pin_user_pages_fast(metadata, 1, FOLL_WRITE, &page);
 	if (ret != 1)
 		return ret < 0 ? ret : -EFAULT;
