@@ -2156,6 +2156,24 @@ static unsigned int io_zcrx_kmem_take(struct io_zcrx_area *area, u32 *slots,
  * Set *exhausted if this call found the area empty and the previous call
  * did not.
  */
+static unsigned int io_zcrx_kmem_refill_fast(struct page_pool *pp,
+					     struct io_zcrx_ifq *ifq,
+					     netmem_ref *netmems,
+					     unsigned int to_alloc)
+{
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	unsigned int got = 0;
+	u32 idx;
+
+	while (got < to_alloc && io_zcrx_kmem_take_slot(area, &idx)) {
+		struct page *page = area->mem.pages[idx];
+
+		net_mp_page_set_page_pool(pp, page);
+		netmems[got++] = page_to_netmem(page);
+	}
+	return got;
+}
+
 static unsigned int io_zcrx_kmem_refill(struct page_pool *pp,
 					struct io_zcrx_ifq *ifq,
 					netmem_ref *netmems,
@@ -2233,6 +2251,10 @@ netmem_ref io_pp_maio_alloc_netmems(struct page_pool *pp, gfp_t gfp)
 		if (unlikely(zcrx_diag_read(zcrx_diag_ptr(ifq), RAW_EPISODE_READ,
 					    READ_ONCE(ifq->maio_exhausted))))
 			io_zcrx_maio_end_exhaustion(ifq);
+		if (allocated < to_alloc)
+			allocated += io_zcrx_kmem_refill_fast(pp, ifq,
+							      netmems + allocated,
+							      to_alloc - allocated);
 	} else {
 		allocated = io_zcrx_kmem_refill(pp, ifq, netmems, to_alloc,
 						&exhausted);

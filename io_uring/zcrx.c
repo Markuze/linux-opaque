@@ -1572,80 +1572,174 @@ static inline bool io_parse_rqe(struct io_uring_zcrx_rqe *rqe,
 	return true;
 }
 
-static bool zcrx_put_refill_slot(struct io_zcrx_slot slot, struct page_pool *pp,
-				 unsigned refs)
-{
-	netmem_ref netmem = io_zcrx_slot_netmem(slot);
+#define ZCRX_FLUSH_BATCH 32
 
-	if (!io_zcrx_put_uref(slot, refs))
-		return false;
-	if (zcrx_diag_read(zcrx_diag_ptr(slot.area->ifq), RAW_GROUP_UNREF,
-			   page_pool_unref_netmem(netmem, refs)) != 0)
-		return false;
-	if (unlikely(netmem_get_pp(netmem) != pp)) {
-		io_zcrx_return_slot(slot);
-		return false;
+struct io_zcrx_refill_item {
+	struct io_zcrx_area *area;
+	u32 idx;
+	u32 refs;
+};
+
+static void zcrx_put_pp_batch(netmem_ref *pp_batch, unsigned int nr_pp)
+{
+	unsigned int i;
+
+	while (nr_pp) {
+		struct page_pool *pp = netmem_get_pp(pp_batch[0]);
+		unsigned int same = 1;
+
+		for (i = 1; i < nr_pp; i++) {
+			if (netmem_get_pp(pp_batch[i]) == pp) {
+				swap(pp_batch[same], pp_batch[i]);
+				same++;
+			}
+		}
+		page_pool_put_unrefed_netmems(pp, pp_batch, same);
+		nr_pp -= same;
+		if (!nr_pp)
+			break;
+		memmove(pp_batch, &pp_batch[same], nr_pp * sizeof(*pp_batch));
 	}
-	/* The page of a kernel area must not reach the device under an outsider. */
-	if (slot.area->mem.is_kernel &&
-	    unlikely(!io_zcrx_page_is_quiet(netmem_to_page(netmem)))) {
-		io_zcrx_kmem_park_slot(pp, slot.area, slot.idx);
-		return false;
-	}
-	return true;
 }
 
-unsigned int io_zcrx_ring_refill(struct page_pool *pp, struct io_zcrx_ifq *ifq,
-				 netmem_ref *netmems, unsigned int to_alloc)
+static unsigned int zcrx_pop_refill_batch(struct io_zcrx_refill_item *items,
+					  unsigned int max_items,
+					  struct io_zcrx_ifq *ifq,
+					  struct zcrx_rq *rq)
 {
-	struct zcrx_rq *rq = &ifq->rq;
 	struct io_uring_zcrx_rqe *rqe;
 	struct zcrx_rq_iter it;
-	struct io_zcrx_slot slot = {};
-	unsigned int slot_refs = 0;
-	unsigned allocated = 0;
+	unsigned int nr = 0;
 
-	/* Empty observations reserve nothing. Compare the kernel's head, not
-	 * the writable user head. A producer release-publishes RQEs with tail;
-	 * an entry published after this acquire can wait for the next poll.
-	 * Nonempty observations must recheck under the consumer lock below.
-	 */
-	if (zcrx_diag_read(zcrx_diag_ptr(ifq), RAW_HEAD_READ, READ_ONCE(rq->cached_head)) ==
-	    zcrx_diag_read(zcrx_diag_ptr(ifq), RAW_EMPTY_READ,
-			   /* Paired with userspace's release-published RQEs. */
-			   smp_load_acquire(&rq->ring->tail)))
-		return 0;
-
-	guard(spinlock_bh)(&rq->lock);
-	zcrx_diag(zcrx_diag_ptr(ifq), RAW_RQ_LOCK, 0);
-
+	lockdep_assert_held(&rq->lock);
 	zcrx_rq_iter_init(&it, rq);
 
-	while (allocated < to_alloc - 1 && zcrx_rq_iter_next(&it, rq, &rqe)) {
-		struct io_zcrx_slot next_slot;
+	while (zcrx_rq_iter_next(&it, rq, &rqe)) {
+		struct io_zcrx_slot slot;
 
-		if (!io_parse_rqe(rqe, ifq, &next_slot))
+		if (!io_parse_rqe(rqe, ifq, &slot))
 			continue;
-		if (slot.area == next_slot.area && slot.idx == next_slot.idx) {
-			slot_refs++;
+		if (nr && items[nr - 1].area == slot.area &&
+		    items[nr - 1].idx == slot.idx) {
+			items[nr - 1].refs++;
 			continue;
 		}
-		if (slot.area && zcrx_put_refill_slot(slot, pp, slot_refs)) {
-			netmems[allocated] = io_zcrx_slot_netmem(slot);
-			allocated++;
-		}
-		slot = next_slot;
-		slot_refs = 1;
-	}
-
-	if (slot.area && zcrx_put_refill_slot(slot, pp, slot_refs)) {
-		netmems[allocated] = io_zcrx_slot_netmem(slot);
-		allocated++;
+		items[nr].area = slot.area;
+		items[nr].idx = slot.idx;
+		items[nr].refs = 1;
+		nr++;
+		if (nr == max_items)
+			break;
 	}
 
 	zcrx_diag_do(zcrx_diag_ptr(ifq), RAW_HEAD_PUBLISH,
 		     /* Consumed RQEs precede publication of the new head. */
 		     smp_store_release(&rq->ring->head, rq->cached_head));
+	return nr;
+}
+
+static noinline_for_stack unsigned int
+zcrx_process_refill_batch(struct page_pool *pp,
+			  const struct io_zcrx_refill_item *items,
+			  unsigned int nr, netmem_ref *netmems,
+			  unsigned int max_alloc)
+{
+	netmem_ref foreign_pp[ZCRX_FLUSH_BATCH];
+	u32 copy_idxs[ZCRX_FLUSH_BATCH];
+	struct io_zcrx_area *copy_area = NULL;
+	unsigned int i, allocated = 0, nr_foreign = 0, nr_copy = 0;
+
+	for (i = 0; i < nr; i++) {
+		struct io_zcrx_slot slot = {
+			.area = items[i].area,
+			.idx = items[i].idx,
+		};
+		netmem_ref netmem = io_zcrx_slot_netmem(slot);
+		struct page_pool *owner_pp;
+
+		if (!io_zcrx_put_uref(slot, items[i].refs))
+			continue;
+		if (zcrx_diag_read(zcrx_diag_ptr(slot.area->ifq), RAW_GROUP_UNREF,
+				   page_pool_unref_netmem(netmem, items[i].refs)) != 0)
+			continue;
+		owner_pp = netmem_get_pp(netmem);
+		if (unlikely(owner_pp != pp)) {
+			zcrx_diag(zcrx_diag_ptr(slot.area->ifq), RAW_RETURN, 1);
+			if (owner_pp) {
+				foreign_pp[nr_foreign++] = netmem;
+				continue;
+			}
+			if (slot.area->mem.is_kernel) {
+				if (copy_area && copy_area != slot.area) {
+					io_zcrx_kmem_return_slots(copy_area,
+								  copy_idxs,
+								  nr_copy);
+					nr_copy = 0;
+				}
+				copy_area = slot.area;
+				copy_idxs[nr_copy++] = slot.idx;
+				continue;
+			}
+			io_zcrx_return_slot_freelist(slot);
+			continue;
+		}
+		/* The page of a kernel area must not reach the device under an outsider. */
+		if (slot.area->mem.is_kernel &&
+		    unlikely(!io_zcrx_page_is_quiet(netmem_to_page(netmem)))) {
+			io_zcrx_kmem_park_slot(pp, slot.area, slot.idx);
+			continue;
+		}
+		if (likely(allocated < max_alloc))
+			netmems[allocated++] = netmem;
+		else
+			foreign_pp[nr_foreign++] = netmem;
+	}
+	if (nr_copy)
+		io_zcrx_kmem_return_slots(copy_area, copy_idxs, nr_copy);
+	if (nr_foreign)
+		zcrx_put_pp_batch(foreign_pp, nr_foreign);
+	return allocated;
+}
+
+unsigned int io_zcrx_ring_refill(struct page_pool *pp, struct io_zcrx_ifq *ifq,
+				 netmem_ref *netmems, unsigned int to_alloc)
+{
+	struct io_zcrx_refill_item items[ZCRX_FLUSH_BATCH];
+	struct zcrx_rq *rq = &ifq->rq;
+	unsigned int allocated = 0, scanned = 0;
+	unsigned int max_scan = (ifq->nr_areas && ifq->areas[0]->mem.is_kernel) ?
+				to_alloc : rq->nr_entries;
+
+	while (allocated < to_alloc && scanned < max_scan) {
+		unsigned int batch_cap, nr;
+
+		/* Empty observations reserve nothing. Compare the kernel's head, not
+		 * the writable user head. A producer release-publishes RQEs with tail;
+		 * an entry published after this acquire can wait for the next poll.
+		 * Nonempty observations must recheck under the consumer lock below.
+		 */
+		if (zcrx_diag_read(zcrx_diag_ptr(ifq), RAW_HEAD_READ,
+				   READ_ONCE(rq->cached_head)) ==
+		    zcrx_diag_read(zcrx_diag_ptr(ifq), RAW_EMPTY_READ,
+				   /* Paired with userspace's release-published RQEs. */
+				   smp_load_acquire(&rq->ring->tail)))
+			break;
+
+		batch_cap = min_t(unsigned int, ZCRX_FLUSH_BATCH,
+				  min(to_alloc - allocated, max_scan - scanned));
+		scoped_guard(spinlock_bh, &rq->lock) {
+			zcrx_diag(zcrx_diag_ptr(ifq), RAW_RQ_LOCK, 0);
+			nr = zcrx_pop_refill_batch(items, batch_cap, ifq, rq);
+		}
+		if (!nr)
+			break;
+		scanned += nr;
+		allocated += zcrx_process_refill_batch(pp, items, nr,
+						       netmems + allocated,
+						       to_alloc - allocated);
+		if (nr < batch_cap)
+			break;
+	}
 	return allocated;
 }
 
@@ -1870,8 +1964,6 @@ static unsigned int zcrx_parse_rq(struct io_zcrx_slot *slots, unsigned int nr,
 	return i;
 }
 
-#define ZCRX_FLUSH_BATCH 32
-
 static void zcrx_return_buffers(struct io_zcrx_slot *slots, unsigned int nr)
 {
 	netmem_ref pp_batch[ZCRX_FLUSH_BATCH];
@@ -1908,22 +2000,8 @@ static void zcrx_return_buffers(struct io_zcrx_slot *slots, unsigned int nr)
 	}
 	if (nr_copy)
 		io_zcrx_kmem_return_slots(copy_area, copy_idxs, nr_copy);
-	while (nr_pp) {
-		struct page_pool *pp = netmem_get_pp(pp_batch[0]);
-		unsigned int same = 1;
-
-		for (i = 1; i < nr_pp; i++) {
-			if (netmem_get_pp(pp_batch[i]) == pp) {
-				swap(pp_batch[same], pp_batch[i]);
-				same++;
-			}
-		}
-		page_pool_put_unrefed_netmems(pp, pp_batch, same);
-		nr_pp -= same;
-		if (!nr_pp)
-			break;
-		memmove(pp_batch, &pp_batch[same], nr_pp * sizeof(*pp_batch));
-	}
+	if (nr_pp)
+		zcrx_put_pp_batch(pp_batch, nr_pp);
 }
 
 static int zcrx_flush_rq(struct io_ring_ctx *ctx, struct io_zcrx_ifq *zcrx,
