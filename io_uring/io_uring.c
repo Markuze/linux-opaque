@@ -293,6 +293,7 @@ static __cold struct io_ring_ctx *io_ring_ctx_alloc(struct io_uring_params *p)
 	ctx->submit_state.free_list.next = NULL;
 	INIT_HLIST_HEAD(&ctx->waitid_list);
 	xa_init_flags(&ctx->zcrx_ctxs, XA_FLAGS_ALLOC);
+	xa_init(&ctx->zcrx_rqs);
 #ifdef CONFIG_IO_URING_OPAQUE_OBJ
 	xa_init_flags(&ctx->opaque_stores, XA_FLAGS_ALLOC | XA_FLAGS_ACCOUNT);
 	xa_init_flags(&ctx->opaque_registrations, XA_FLAGS_ACCOUNT);

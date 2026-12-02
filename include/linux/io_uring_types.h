@@ -502,6 +502,8 @@ struct io_ring_ctx {
 
 	/* Stores zcrx object pointers of type struct io_zcrx_ifq */
 	struct xarray			zcrx_ctxs;
+	/* Stores optional per-importer private zcrx refill rings */
+	struct xarray			zcrx_rqs;
 #ifdef CONFIG_IO_URING_OPAQUE_OBJ
 	struct xarray			opaque_stores;
 	/* Same IDs, setup-owned magazine contexts; protected by uring_lock. */

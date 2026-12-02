@@ -461,11 +461,18 @@ static void io_fill_zcrx_offsets(struct io_uring_zcrx_offsets *offsets)
 	offsets->rqes = ALIGN(sizeof(struct zcrx_rq_hdr), L1_CACHE_BYTES);
 }
 
-static int io_allocate_rbuf_ring(struct io_ring_ctx *ctx,
-				 struct io_zcrx_ifq *ifq,
-				 struct io_uring_zcrx_ifq_reg *reg,
-				 struct io_uring_region_desc *rd,
-				 u32 id)
+struct io_zcrx_import_rq {
+	struct io_mapped_region		rq_region;
+	struct user_struct		*user;
+	struct zcrx_rq			rq;
+};
+
+static int io_allocate_rbuf_ring_to(struct io_ring_ctx *ctx,
+				    struct io_mapped_region *rq_region,
+				    struct zcrx_rq *rq,
+				    struct io_uring_zcrx_ifq_reg *reg,
+				    struct io_uring_region_desc *rd,
+				    u32 id)
 {
 	u64 mmap_offset;
 	size_t off, size;
@@ -481,16 +488,37 @@ static int io_allocate_rbuf_ring(struct io_ring_ctx *ctx,
 	mmap_offset = IORING_MAP_OFF_ZCRX_REGION;
 	mmap_offset += (u64)id << IORING_OFF_ZCRX_SHIFT;
 
-	ret = io_create_region(ctx->user, &ifq->rq_region, rd, mmap_offset);
+	ret = io_create_region(ctx->user, rq_region, rd, mmap_offset);
 	if (ret < 0)
 		return ret;
 
-	ptr = io_region_get_ptr(&ifq->rq_region);
-	ifq->rq.ring = (struct zcrx_rq_hdr *)ptr;
-	ifq->rq.rqes = (struct io_uring_zcrx_rqe *)(ptr + off);
+	ptr = io_region_get_ptr(rq_region);
+	rq->ring = (struct zcrx_rq_hdr *)ptr;
+	rq->rqes = (struct io_uring_zcrx_rqe *)(ptr + off);
 
-	memset(ifq->rq.ring, 0, sizeof(*ifq->rq.ring));
+	memset(rq->ring, 0, sizeof(*rq->ring));
 	return 0;
+}
+
+static int io_allocate_rbuf_ring(struct io_ring_ctx *ctx,
+				 struct io_zcrx_ifq *ifq,
+				 struct io_uring_zcrx_ifq_reg *reg,
+				 struct io_uring_region_desc *rd,
+				 u32 id)
+{
+	return io_allocate_rbuf_ring_to(ctx, &ifq->rq_region, &ifq->rq,
+					reg, rd, id);
+}
+
+static void zcrx_free_import_rq(struct io_zcrx_import_rq *irq)
+{
+	if (!irq)
+		return;
+	io_free_region(irq->user, &irq->rq_region);
+	free_uid(irq->user);
+	irq->rq.ring = IO_URING_PTR_POISON;
+	irq->rq.rqes = IO_URING_PTR_POISON;
+	kfree(irq);
 }
 
 static void io_free_rbuf_ring(struct io_zcrx_ifq *ifq)
@@ -970,10 +998,15 @@ static void zcrx_unregister(struct io_zcrx_ifq *ifq, struct io_ring_ctx *ctx)
 struct io_mapped_region *io_zcrx_get_region(struct io_ring_ctx *ctx,
 					    unsigned int id)
 {
-	struct io_zcrx_ifq *ifq = xa_load(&ctx->zcrx_ctxs, id);
+	struct io_zcrx_import_rq *irq;
+	struct io_zcrx_ifq *ifq;
 
 	lockdep_assert_held(&ctx->mmap_lock);
 
+	irq = xa_load(&ctx->zcrx_rqs, id);
+	if (irq)
+		return &irq->rq_region;
+	ifq = xa_load(&ctx->zcrx_ctxs, id);
 	return ifq ? &ifq->rq_region : NULL;
 }
 
@@ -1039,10 +1072,52 @@ static int zcrx_export(struct io_ring_ctx *ctx, struct io_zcrx_ifq *ifq,
 	return 0;
 }
 
+static struct io_zcrx_import_rq *
+zcrx_import_alloc_rq(struct io_ring_ctx *ctx, struct io_zcrx_ifq *ifq,
+		     struct io_uring_zcrx_ifq_reg *reg,
+		     struct io_uring_region_desc *rd, u32 id)
+{
+	struct io_zcrx_import_rq *irq;
+	int ret;
+
+	if (reg->rq_entries > IO_RQ_MAX_ENTRIES) {
+		if (!(ctx->flags & IORING_SETUP_CLAMP))
+			return ERR_PTR(-EINVAL);
+		reg->rq_entries = IO_RQ_MAX_ENTRIES;
+	}
+	reg->rq_entries = roundup_pow_of_two(reg->rq_entries);
+
+	if (copy_from_user(rd, u64_to_user_ptr(reg->region_ptr), sizeof(*rd)))
+		return ERR_PTR(-EFAULT);
+
+	irq = kzalloc_obj(*irq);
+	if (!irq)
+		return ERR_PTR(-ENOMEM);
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
+	irq->rq.diag = ifq->diag;
+#endif
+	spin_lock_init(&irq->rq.lock);
+	irq->rq.nr_entries = reg->rq_entries;
+	if (ctx->user) {
+		get_uid(ctx->user);
+		irq->user = ctx->user;
+	}
+
+	ret = io_allocate_rbuf_ring_to(ctx, &irq->rq_region, &irq->rq,
+				       reg, rd, id);
+	if (ret) {
+		zcrx_free_import_rq(irq);
+		return ERR_PTR(ret);
+	}
+	return irq;
+}
+
 static int import_zcrx(struct io_ring_ctx *ctx,
 		       struct io_uring_zcrx_ifq_reg __user *arg,
 		       struct io_uring_zcrx_ifq_reg *reg)
 {
+	struct io_zcrx_import_rq *irq = NULL;
+	struct io_uring_region_desc rd;
 	struct io_zcrx_ifq *ifq;
 	struct file *file;
 	int fd, ret;
@@ -1052,7 +1127,7 @@ static int import_zcrx(struct io_ring_ctx *ctx,
 		return -EINVAL;
 	if (!(ctx->flags & (IORING_SETUP_CQE32|IORING_SETUP_CQE_MIXED)))
 		return -EINVAL;
-	if (reg->if_rxq || reg->rq_entries || reg->region_ptr)
+	if (reg->if_rxq || (!!reg->rq_entries != !!reg->region_ptr))
 		return -EINVAL;
 	if (reg->event_desc)
 		return -EINVAL;
@@ -1072,6 +1147,9 @@ static int import_zcrx(struct io_ring_ctx *ctx,
 	/* For a MAIO instance, the area pointer is an output buffer. */
 	if (reg->area_ptr && !ifq->maio)
 		return -EINVAL;
+	/* Only MAIO instances support per-importer private refill rings. */
+	if (reg->rq_entries && !ifq->maio)
+		return -EINVAL;
 	zcrx_diag_do(zcrx_diag_ptr(ifq), IMPORT_GET, refcount_inc(&ifq->refs));
 	zcrx_diag_do(zcrx_diag_ptr(ifq), IMPORT_USER_GET, refcount_inc(&ifq->user_refs));
 
@@ -1082,9 +1160,23 @@ static int import_zcrx(struct io_ring_ctx *ctx,
 			goto err;
 	}
 
+	if (reg->rq_entries) {
+		irq = zcrx_import_alloc_rq(ctx, ifq, reg, &rd, id);
+		if (IS_ERR(irq)) {
+			ret = PTR_ERR(irq);
+			irq = NULL;
+			goto err_xa_erase;
+		}
+	} else {
+		io_fill_zcrx_offsets(&reg->offsets);
+	}
+
 	reg->zcrx_id = id;
-	io_fill_zcrx_offsets(&reg->offsets);
 	if (copy_to_user(arg, reg, sizeof(*reg))) {
+		ret = -EFAULT;
+		goto err_xa_erase;
+	}
+	if (irq && copy_to_user(u64_to_user_ptr(reg->region_ptr), &rd, sizeof(rd))) {
 		ret = -EFAULT;
 		goto err_xa_erase;
 	}
@@ -1107,15 +1199,24 @@ static int import_zcrx(struct io_ring_ctx *ctx,
 	}
 
 	scoped_guard(mutex, &ctx->mmap_lock) {
-		ret = -ENOMEM;
-		if (xa_store(&ctx->zcrx_ctxs, id, ifq, GFP_KERNEL))
+		if (irq) {
+			ret = xa_err(xa_store(&ctx->zcrx_rqs, id, irq, GFP_KERNEL));
+			if (ret)
+				goto err_xa_erase;
+		}
+		ret = xa_err(xa_store(&ctx->zcrx_ctxs, id, ifq, GFP_KERNEL));
+		if (ret) {
+			if (irq)
+				xa_erase(&ctx->zcrx_rqs, id);
 			goto err_xa_erase;
+		}
 	}
 
 	return 0;
 err_xa_erase:
 	scoped_guard(mutex, &ctx->mmap_lock)
 		xa_erase(&ctx->zcrx_ctxs, id);
+	zcrx_free_import_rq(irq);
 err:
 	/* the import path never set the ->master_ctx ref, don't drop it */
 	zcrx_unregister(ifq, NULL);
@@ -1433,6 +1534,11 @@ static inline void set_zcrx_entry_mark(struct io_ring_ctx *ctx, unsigned long id
 	xa_set_mark(&ctx->zcrx_ctxs, id, XA_MARK_1);
 }
 
+static void zcrx_flush_rq_private(struct io_ring_ctx *ctx,
+				  struct io_zcrx_ifq *zcrx,
+				  struct zcrx_rq *rq,
+				  bool interruptible);
+
 void io_terminate_zcrx(struct io_ring_ctx *ctx)
 {
 	struct io_zcrx_ifq *ifq;
@@ -1441,14 +1547,21 @@ void io_terminate_zcrx(struct io_ring_ctx *ctx)
 	lockdep_assert_held(&ctx->uring_lock);
 
 	while (1) {
-		scoped_guard(mutex, &ctx->mmap_lock)
+		struct io_zcrx_import_rq *irq = NULL;
+
+		scoped_guard(mutex, &ctx->mmap_lock) {
 			ifq = xa_find(&ctx->zcrx_ctxs, &id, ULONG_MAX, XA_PRESENT);
+			if (ifq)
+				irq = xa_load(&ctx->zcrx_rqs, id);
+		}
 		if (!ifq)
 			break;
 		if (WARN_ON_ONCE(is_zcrx_entry_marked(ctx, id)))
 			break;
 		set_zcrx_entry_mark(ctx, id);
 		id++;
+		if (irq)
+			zcrx_flush_rq_private(ctx, ifq, &irq->rq, false);
 		zcrx_unregister_user(ifq, ctx);
 	}
 }
@@ -1460,6 +1573,8 @@ void io_unregister_zcrx(struct io_ring_ctx *ctx)
 	lockdep_assert_held(&ctx->uring_lock);
 
 	while (1) {
+		struct io_zcrx_import_rq *irq = NULL;
+
 		scoped_guard(mutex, &ctx->mmap_lock) {
 			unsigned long id = 0;
 
@@ -1470,10 +1585,15 @@ void io_unregister_zcrx(struct io_ring_ctx *ctx)
 					break;
 				}
 				xa_erase(&ctx->zcrx_ctxs, id);
+				irq = xa_erase(&ctx->zcrx_rqs, id);
 			}
 		}
 		if (!ifq)
 			break;
+		if (irq) {
+			zcrx_flush_rq_private(ctx, ifq, &irq->rq, false);
+			zcrx_free_import_rq(irq);
+		}
 		/*
 		 * io_uring can run requests and return buffers to the user
 		 * after termination, scrub it again.
@@ -1485,6 +1605,7 @@ void io_unregister_zcrx(struct io_ring_ctx *ctx)
 	}
 
 	xa_destroy(&ctx->zcrx_ctxs);
+	xa_destroy(&ctx->zcrx_rqs);
 }
 
 struct zcrx_rq_iter {
@@ -1553,7 +1674,8 @@ static inline bool io_parse_rqe(struct io_uring_zcrx_rqe *rqe,
 	unsigned niov_idx, area_idx;
 	struct io_zcrx_area *area;
 
-	lockdep_assert_held(&ifq->rq.lock);
+	/* MAIO has a single immutable area; non-MAIO protects areas with rq.lock. */
+	lockdep_assert(ifq->maio || lockdep_is_held(&ifq->rq.lock));
 
 	area_idx = off >> IORING_ZCRX_AREA_SHIFT;
 	niov_idx = (off & ~IORING_ZCRX_AREA_MASK) >> ifq->niov_shift;
@@ -2004,16 +2126,54 @@ static void zcrx_return_buffers(struct io_zcrx_slot *slots, unsigned int nr)
 		zcrx_put_pp_batch(pp_batch, nr_pp);
 }
 
+static void zcrx_flush_rq_private(struct io_ring_ctx *ctx,
+				  struct io_zcrx_ifq *zcrx,
+				  struct zcrx_rq *rq,
+				  bool interruptible)
+{
+	struct io_zcrx_slot slots[ZCRX_FLUSH_BATCH];
+	unsigned int total = 0;
+	unsigned int nr;
+
+	lockdep_assert_held(&ctx->uring_lock);
+
+	do {
+		if (zcrx_diag_read(zcrx_diag_ptr(zcrx), RAW_HEAD_READ,
+				   READ_ONCE(rq->cached_head)) ==
+		    zcrx_diag_read(zcrx_diag_ptr(zcrx), RAW_EMPTY_READ,
+				   /* Paired with userspace's release-published RQEs. */
+				   smp_load_acquire(&rq->ring->tail)))
+			break;
+
+		nr = zcrx_parse_rq(slots, ZCRX_FLUSH_BATCH, zcrx, rq);
+		if (nr)
+			zcrx_return_buffers(slots, nr);
+
+		total += nr;
+
+		if (interruptible && fatal_signal_pending(current))
+			break;
+		cond_resched();
+	} while (nr == ZCRX_FLUSH_BATCH && total < rq->nr_entries);
+}
+
 static int zcrx_flush_rq(struct io_ring_ctx *ctx, struct io_zcrx_ifq *zcrx,
 			 struct zcrx_ctrl *ctrl)
 {
 	struct zcrx_ctrl_flush_rq *frq = &ctrl->zc_flush;
 	struct io_zcrx_slot slots[ZCRX_FLUSH_BATCH];
+	struct io_zcrx_import_rq *irq;
 	unsigned total = 0;
 	unsigned nr;
 
 	if (!mem_is_zero(&frq->__resv, sizeof(frq->__resv)))
 		return -EINVAL;
+
+	irq = ctx ? xa_load(&ctx->zcrx_rqs, ctrl->zcrx_id) : NULL;
+	if (irq) {
+		zcrx_flush_rq_private(ctx, zcrx, &irq->rq, true);
+		return 0;
+	}
 
 	do {
 		struct zcrx_rq *rq = &zcrx->rq;
