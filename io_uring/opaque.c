@@ -10420,9 +10420,11 @@ again:
 			mub.steal_in = 0;
 			mub.steal_out = 0;
 			mub.exhausted = false;
-			maio_refs = mub.pool && mub.pool->maio &&
+			maio_refs = !op->suffix_length && !op->prefix_length &&
+				    mub.pool && mub.pool->maio &&
 				    io_opaque_send_maio_refs(op);
-			pp_refs = !maio_refs && mub.pool &&
+			pp_refs = !op->suffix_length && !op->prefix_length &&
+				  !maio_refs && mub.pool &&
 				  io_opaque_send_pp_refs(op);
 			mub.maio_refs = maio_refs;
 			mub.pp_refs = pp_refs;
