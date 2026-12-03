@@ -7467,6 +7467,29 @@ void io_opaque_fail(struct io_kiocb *req)
 }
 
 /*
+ * pool->frames and pool->ops are kvzalloc()-allocated and typically vmalloc-backed.
+ * Under CONFIG_HARDENED_USERCOPY, copy_from_user() into a vmalloc address acquires
+ * the global vmap busy spinlock on every call. Bounce through a small stack buffer
+ * so the usercopy target is a stack object and only memcpy() writes into vmalloc.
+ */
+static int io_opaque_copy_from_user_vm(void *dst, const void __user *src, u32 len)
+{
+	u8 buf[256];
+
+	while (len) {
+		u32 chunk = min_t(u32, len, sizeof(buf));
+
+		if (copy_from_user(buf, src, chunk))
+			return -EFAULT;
+		memcpy(dst, buf, chunk);
+		dst += chunk;
+		src += chunk;
+		len -= chunk;
+	}
+	return 0;
+}
+
+/*
  * Snapshot framing before TX admission can consume a LAST handle. Only a send
  * with a frame gets here: one without is resolved at prep.
  */
@@ -7513,11 +7536,13 @@ static int io_opaque_frame_import(struct io_opaque_req *op)
 			op->framing = pool->frames + (offset / sizeof(*op)) *
 						 IORING_OPAQUE_FRAME_MAX;
 			if ((frame.prefix_length &&
-			     copy_from_user(op->framing, u64_to_user_ptr(frame.prefix),
-					    frame.prefix_length)) ||
+			     io_opaque_copy_from_user_vm(op->framing,
+							 u64_to_user_ptr(frame.prefix),
+							 frame.prefix_length)) ||
 			    (frame.suffix_length &&
-			     copy_from_user(op->framing + frame.prefix_length,
-					    u64_to_user_ptr(frame.suffix), frame.suffix_length)))
+			     io_opaque_copy_from_user_vm(op->framing + frame.prefix_length,
+							 u64_to_user_ptr(frame.suffix),
+							 frame.suffix_length)))
 				return -EFAULT;
 			atomic64_add(bytes, &op->store->framing_copied);
 			io_opaque_count(IO_OPAQUE_STAT_FRAMING_COPIED, bytes);
@@ -8496,12 +8521,15 @@ int io_opaque_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	if (op->msg_flags & MSG_DONTWAIT)
 		req->flags |= REQ_F_NOWAIT;
 	if (send_flags & IORING_OPAQUE_SEND_DATAGRAM) {
+		struct sockaddr_in dst;
+
 		if (send_flags != (IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_DATAGRAM) ||
 		    op->offset || !op->addr || !op->handle || op->length > 65507 ||
 		    (msg_flags & MSG_MORE))
 			return -EINVAL;
-		if (copy_from_user(&op->destination, op->addr, sizeof(op->destination)))
+		if (copy_from_user(&dst, op->addr, sizeof(dst)))
 			return -EFAULT;
+		op->destination = dst;
 		if (op->destination.sin_family != AF_INET || !op->destination.sin_port)
 			return -EINVAL;
 		op->addr = NULL;
