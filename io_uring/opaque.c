@@ -10219,6 +10219,54 @@ finish:
 	return IOU_COMPLETE;
 }
 
+#define IO_OPAQUE_COALESCE_BODY_MAX	PAGE_SIZE
+#define IO_OPAQUE_COALESCE_KVECS	10
+
+/*
+ * Coalesce a small framed TCP send (prefix + body + suffix) into a single
+ * kvec array so tcp_sendmsg_locked() packs all three parts into one skb
+ * without per-part locking, MSG_ZEROCOPY ubuf tracking, or extra segments.
+ */
+static u32 io_opaque_send_build_coalesced(const struct io_opaque_req *op,
+					  struct kvec *kvecs)
+{
+	u32 nr = 0, i, rem;
+
+	if (op->progress || !(op->prefix_length || op->suffix_length) ||
+	    !op->length || op->length > IO_OPAQUE_COALESCE_BODY_MAX ||
+	    !iov_iter_is_bvec(&op->iter) ||
+	    iov_iter_count(&op->iter) != op->length ||
+	    op->iter.iov_offset ||
+	    op->iter.nr_segs > IO_OPAQUE_COALESCE_KVECS - 2)
+		return 0;
+
+	if (op->prefix_length) {
+		kvecs[nr].iov_base = op->framing;
+		kvecs[nr].iov_len = op->prefix_length;
+		nr++;
+	}
+	rem = op->length;
+	for (i = 0; i < op->iter.nr_segs && rem; i++) {
+		const struct bio_vec *bv = &op->iter.bvec[i];
+		u32 len = min(bv->bv_len, rem);
+
+		if (PageHighMem(bv->bv_page))
+			return 0;
+		kvecs[nr].iov_base = page_address(bv->bv_page) + bv->bv_offset;
+		kvecs[nr].iov_len = len;
+		nr++;
+		rem -= len;
+	}
+	if (rem)
+		return 0;
+	if (op->suffix_length) {
+		kvecs[nr].iov_base = op->framing + op->prefix_length;
+		kvecs[nr].iov_len = op->suffix_length;
+		nr++;
+	}
+	return nr;
+}
+
 int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 {
 	struct io_opaque_req *op = req->async_data;
@@ -10229,11 +10277,11 @@ int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 	 */
 	struct io_opaque_msg_ubuf mub __uninitialized;
 	struct msghdr msg __uninitialized;
+	struct kvec kvecs[IO_OPAQUE_COALESCE_KVECS] __uninitialized;
 	struct sock *sk = NULL;
-	struct kvec vec;
 	u32 body_end;
 	bool body = false, splice = false, fresh = false, left, owned = false;
-	bool joined = false;
+	bool joined = false, coalesced = false;
 	int ret, sec = 0;
 
 	if (op->store->rx)
@@ -10323,15 +10371,27 @@ int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 	}
 
 again:
+	coalesced = false;
 	body_end = op->prefix_length + op->length;
 	body = op->length && op->progress >= op->prefix_length &&
 	       op->progress < body_end;
-	if (!op->length) {
-		vec.iov_base = op->framing + op->progress;
-		vec.iov_len = op->total_length - op->progress;
+	if (owned && !op->progress) {
+		u32 nr = io_opaque_send_build_coalesced(op, kvecs);
+
+		if (nr) {
+			iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, kvecs, nr, op->total_length);
+			coalesced = true;
+			body = false;
+		}
+	}
+	if (coalesced) {
+		/* Prefix, small body, and suffix travel in one tcp_sendmsg_locked() call. */
+	} else if (!op->length) {
+		kvecs[0].iov_base = op->framing + op->progress;
+		kvecs[0].iov_len = op->total_length - op->progress;
 	} else if (op->progress < op->prefix_length) {
-		vec.iov_base = op->framing + op->progress;
-		vec.iov_len = op->prefix_length - op->progress;
+		kvecs[0].iov_base = op->framing + op->progress;
+		kvecs[0].iov_len = op->prefix_length - op->progress;
 		msg.msg_flags |= MSG_MORE;
 	} else if (body) {
 		if (!iov_iter_count(&op->iter)) {
@@ -10359,9 +10419,9 @@ again:
 			mub.steal_in = 0;
 			mub.steal_out = 0;
 			mub.exhausted = false;
-			maio_refs = !op->suffix_length && mub.pool && mub.pool->maio &&
+			maio_refs = mub.pool && mub.pool->maio &&
 				    io_opaque_send_maio_refs(op);
-			pp_refs = !op->suffix_length && !maio_refs && mub.pool &&
+			pp_refs = !maio_refs && mub.pool &&
 				  io_opaque_send_pp_refs(op);
 			mub.maio_refs = maio_refs;
 			mub.pp_refs = pp_refs;
@@ -10395,11 +10455,11 @@ again:
 		    (!(op->send_flags & IORING_OPAQUE_SEND_VECTOR) && op->cursor_remaining))
 			msg.msg_flags |= MSG_MORE;
 	} else {
-		vec.iov_base = op->framing + op->prefix_length + op->progress - body_end;
-		vec.iov_len = op->total_length - op->progress;
+		kvecs[0].iov_base = op->framing + op->prefix_length + op->progress - body_end;
+		kvecs[0].iov_len = op->total_length - op->progress;
 	}
-	if (!body)
-		iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &vec, 1, vec.iov_len);
+	if (!body && !coalesced)
+		iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &kvecs[0], 1, kvecs[0].iov_len);
 	if (owned) {
 		IO_OPAQUE_SEND_LOCKED_CALL();
 		IO_OPAQUE_SEND_PART(&msg, &mub, true);
@@ -10430,7 +10490,14 @@ again:
 	}
 sent:
 	if (ret > 0) {
-		if (body) {
+		if (coalesced) {
+			if (ret > op->prefix_length) {
+				u32 body_sent = min_t(u32, ret - op->prefix_length, op->length);
+
+				iov_iter_advance(&op->iter, body_sent);
+				io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, body_sent);
+			}
+		} else if (body) {
 			op->iter = msg.msg_iter;
 			if (!splice)
 				io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);

@@ -1254,7 +1254,8 @@ restart:
 		trace_tcp_sendmsg_locked(sk, msg, skb, size_goal);
 
 		if (copy <= 0 || !tcp_skb_can_collapse_to(skb) ||
-		    unlikely(skb_frags_readable(skb) != !binding)) {
+		    unlikely(skb_frags_readable(skb) != !binding) ||
+		    unlikely(!zc && skb_zcopy_managed(skb))) {
 			bool first_skb;
 
 new_segment:
