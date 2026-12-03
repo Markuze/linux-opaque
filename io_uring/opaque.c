@@ -10001,7 +10001,8 @@ static u32 io_opaque_data_steal_mask_from(struct io_opaque_data *data,
 	struct io_opaque_extent *extent;
 	u32 idx = 0, mask = 0;
 
-	if (!start || !nr || nr > 32 || refcount_read(&data->refs) != 1)
+	if (!start || !nr || nr > 32 || refcount_read(&data->refs) != 1 ||
+	    READ_ONCE(data->sent))
 		return 0;
 	for (extent = start; extent && idx < nr;
 	     extent = io_opaque_data_next(data, extent), idx++) {

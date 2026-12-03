@@ -158,9 +158,10 @@ static bool opaque_gc_root_valid(struct io_opaque_gc *gc, struct io_opaque_data 
 {
 	u32 slot;
 
-	if (!root->area || !root->units ||
+	if (!root->area ||
 	    (root->ref != IO_OPAQUE_REF_PAGE && root->ref != IO_OPAQUE_REF_MAIO &&
-	     root->ref != IO_OPAQUE_REF_PP))
+	     root->ref != IO_OPAQUE_REF_PP) ||
+	    (!root->units && root->ref == IO_OPAQUE_REF_PAGE))
 		return false;
 	if (root->gc_slot < gc->area->nia.num_niovs &&
 	    gc->area->mem.pages[root->gc_slot] == root->page)
@@ -176,6 +177,10 @@ static bool opaque_gc_enroll_root(struct io_opaque_gc *gc, struct io_opaque_data
 {
 	struct io_opaque_gc_slot *slot;
 
+	if (!root->units) {
+		root->gc_done = true;
+		return true;
+	}
 	if (!root->gc_refs++) {
 		root->gc_store = data->chain_store;
 		slot = &gc->slots[root->gc_slot];
@@ -203,8 +208,11 @@ static bool opaque_gc_enroll_root(struct io_opaque_gc *gc, struct io_opaque_data
 static bool opaque_gc_remove_root(struct io_opaque_gc *gc, struct io_opaque_data *data,
 				  struct io_opaque_backing *root)
 {
-	struct io_opaque_gc_slot *slot = &gc->slots[root->gc_slot];
+	struct io_opaque_gc_slot *slot;
 
+	if (!root->units)
+		return true;
+	slot = &gc->slots[root->gc_slot];
 	if (--root->gc_refs)
 		return true;
 	if (!root->gc_done) {
@@ -225,7 +233,7 @@ static bool opaque_gc_remove_root(struct io_opaque_gc *gc, struct io_opaque_data
 static bool opaque_gc_root_done(struct io_opaque_gc *gc, struct io_opaque_data *data,
 				struct io_opaque_backing *root)
 {
-	return root->gc_done;
+	return !root->units || root->gc_done;
 }
 
 static void opaque_gc_finish_batch(struct io_opaque_gc *gc, struct list_head *done)
