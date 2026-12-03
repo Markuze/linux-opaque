@@ -4562,7 +4562,7 @@ static inline void skb_split_inside_header(struct sk_buff *skb,
 
 static inline void skb_split_no_header(struct sk_buff *skb,
 				       struct sk_buff* skb1,
-				       const u32 len, int pos)
+				       const u32 len, int pos, bool managed)
 {
 	int i, k = 0;
 	const int nfrags = skb_shinfo(skb)->nr_frags;
@@ -4587,7 +4587,8 @@ static inline void skb_split_no_header(struct sk_buff *skb,
 				 *    where splitting is expensive.
 				 * 2. Split is accurately. We make this.
 				 */
-				skb_frag_ref(skb1, k);
+				if (!managed)
+					skb_frag_ref(skb1, k);
 				skb_frag_off_add(&skb_shinfo(skb1)->frags[0], len - pos);
 				skb_frag_size_sub(&skb_shinfo(skb1)->frags[0], len - pos);
 				skb_frag_size_set(&skb_shinfo(skb)->frags[i], len - pos);
@@ -4612,9 +4613,12 @@ static inline void skb_split_no_header(struct sk_buff *skb,
 void skb_split(struct sk_buff *skb, struct sk_buff *skb1, const u32 len)
 {
 	int pos = skb_headlen(skb);
-	const int zc_flags = SKBFL_SHARED_FRAG | SKBFL_PURE_ZEROCOPY;
+	const int zc_flags = SKBFL_SHARED_FRAG | SKBFL_PURE_ZEROCOPY |
+			     SKBFL_MANAGED_FRAG_REFS;
+	bool managed = skb_zcopy(skb) && skb_zcopy_managed(skb);
 
-	skb_zcopy_downgrade_managed(skb);
+	if (unlikely(!managed && skb_zcopy_managed(skb)))
+		skb_zcopy_downgrade_managed(skb);
 
 	skb_shinfo(skb1)->flags |= skb_shinfo(skb)->flags & zc_flags;
 	skb_zerocopy_clone(skb1, skb, 0);
@@ -4622,7 +4626,7 @@ void skb_split(struct sk_buff *skb, struct sk_buff *skb1, const u32 len)
 	if (len < pos)	/* Split line is inside header. */
 		skb_split_inside_header(skb, skb1, len, pos);
 	else		/* Second chunk has no header, nothing to copy. */
-		skb_split_no_header(skb, skb1, len, pos);
+		skb_split_no_header(skb, skb1, len, pos, managed);
 }
 EXPORT_SYMBOL(skb_split);
 
