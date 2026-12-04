@@ -1608,6 +1608,9 @@ static int virtblk_probe(struct virtio_device *vdev)
 			goto out_cleanup_disk;
 	}
 
+	if (!bdev_is_zoned(vblk->disk->part0))
+		vblk->disk->raw_scan_eligible = true;
+
 	err = device_add_disk(&vdev->dev, vblk->disk, virtblk_attr_groups);
 	if (err)
 		goto out_cleanup_disk;
