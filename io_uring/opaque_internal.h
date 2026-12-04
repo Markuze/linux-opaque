@@ -319,6 +319,8 @@ struct io_opaque_data {
 	/* Set for a descriptor owned by the store's fixed version pool. */
 	bool pooled;
 	bool extent_indexed;
+	/* Chain was validated once at publish/finalization; immutable thereafter. */
+	bool chain_validated;
 	u32 first, last;
 	struct io_opaque_store *chain_store;
 	/*
@@ -485,9 +487,12 @@ struct io_opaque_vec {
 	u32 cap_nr;
 	u32 cap_segs;
 	bool pooled;
-	/* Next range and bytes prepared into the persistent request window. */
+	/* Next range and bytes prepared into the persistent request window or stream cursor. */
 	u32 cursor_entry;
 	u32 cursor_offset;
+	struct io_opaque_extent *cursor_extent;
+	u32 cursor_ext_off;
+	u32 cursor_ext_rem;
 	/* The largest entry; the copy threshold applies to it. */
 	u32 max_len;
 	struct io_uring_opaque_send_entry *ent;
@@ -706,21 +711,29 @@ void io_opaque_gc_publish_peaks(u64 epoch, u64 versions, u64 slots, u64 visits);
  */
 struct io_opaque_ubuf {
 	struct ubuf_info uarg;
-	/* Entries of folio[]. */
+	/* Entries of refs[]. */
 	u8 nr;
-	/* Bit i set: folio[i] holds a MAIO pool ref via pool->maio, not folio_get(). */
+	/* Bit i set: refs[i].folio holds a MAIO pool ref via pool->maio, not folio_get(). */
 	u32 maio_mask;
-	/* Bit i set: folio[i] holds a non-MAIO page_pool ref, not folio_get(). */
+	/* Bit i set: refs[i].folio holds a non-MAIO page_pool ref, not folio_get(). */
 	u32 pp_mask;
+	/* Bit i set: refs[i].data holds an object-level data->refs pin in @store. */
+	u32 data_mask;
 	/*
-	 * Link in the pool of a ubuf that has completed and is waiting for a skb.
+	 * Link in the pool of a ubuf that has completed and is waiting for a skb,
+	 * or on pool->maio_deferred / pool->data_deferred.
 	 * KASAN poisons a ubuf in the pool but for this (io_opaque_ubuf_poison()).
 	 */
 	struct llist_node node;
 	/* Where the ubuf goes when its last skb is freed; none for one that is only freed. */
 	struct io_opaque_ubuf_pool *pool;
-	/* The distinct folios of the fragments of the skbs that share the ubuf. */
-	struct folio *folio[MAX_SKB_FRAGS];
+	/* Store owning entries in data_mask; pinned via store->refs while data_mask != 0. */
+	struct io_opaque_store *store;
+	/* Distinct folios or pinned objects backing the managed fragments of the skb. */
+	union {
+		struct folio *folio;
+		struct io_opaque_data *data;
+	} refs[MAX_SKB_FRAGS];
 } __aligned(16);
 
 /*
@@ -748,6 +761,8 @@ struct io_opaque_ubuf_pool {
 	struct llist_head maio_deferred;
 	struct irq_work maio_defer_work;
 	struct tasklet_struct maio_defer_tasklet;
+	struct llist_head data_deferred;
+	struct work_struct data_defer_work;
 	struct llist_head done ____cacheline_aligned_in_smp;
 	atomic_t nr;
 	spinlock_t lock ____cacheline_aligned_in_smp;
@@ -778,13 +793,26 @@ struct io_opaque_msg_ubuf {
 	struct ubuf_info uarg;
 	/* The pool of the send's store, for the ubufs of its skbs; or none. */
 	struct io_opaque_ubuf_pool *pool;
-	const struct bio_vec *steal_base;
-	u32 steal_nr;
-	u32 steal_in;
-	u32 steal_out;
+	union {
+		struct {
+			const struct bio_vec *steal_base;
+			u32 steal_nr;
+			u32 steal_in;
+			u32 steal_out;
+		};
+		struct {
+			struct io_opaque_req *op;
+			struct sock *sk;
+			u32 pos;
+		};
+	};
 	bool exhausted;
+	bool alloc_fail;
 	bool maio_refs;
 	bool pp_refs;
+	bool stream;
+	bool pin_data;
+	bool can_steal;
 };
 
 /* Evaluation tunables; module parameters, not ABI. */
