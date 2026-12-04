@@ -316,28 +316,40 @@ static noinline netmem_ref page_pool_mag_refill(struct page_pool *pool, int pref
 {
 	struct page_pool_mag_cpu *pcp;
 	unsigned long word;
-	bool in_softirq, from_depot;
-	netmem_ref netmem = 0;
+	bool in_softirq, from_depot = false;
+	netmem_ref waived = 0;
 
 	if (unlikely(!pool->mag))
 		return 0;
 	in_softirq = page_pool_mag_lock(pool);
 	pcp = this_cpu_ptr(pool->mag);
-	from_depot = !magazine_local_available(&pcp->user);
-	if (magazine_take(&pcp->user, &word))
+	while (pool->alloc.count < PP_ALLOC_CACHE_REFILL) {
+		bool empty_local = !magazine_local_available(&pcp->user);
+		netmem_ref netmem;
+
+		if (!magazine_take(&pcp->user, &word))
+			break;
+		if (empty_local)
+			from_depot = true;
 		netmem = (__force netmem_ref)word;
-	page_pool_mag_unlock(pool, in_softirq);
-	if (!netmem)
-		return 0;
-	if (unlikely(!netmem_is_pref_nid(netmem, pref_nid))) {
-		page_pool_return_netmem(pool, netmem);
-		alloc_stat_inc(pool, waive);
-		return 0;
+		if (!pool->mp_ops && unlikely(!netmem_is_pref_nid(netmem, pref_nid))) {
+			waived = netmem;
+			break;
+		}
+		pool->alloc.cache[pool->alloc.count++] = netmem;
 	}
-	alloc_stat_inc(pool, mag);
-	if (from_depot)
-		alloc_stat_inc(pool, depot);
-	return netmem;
+	page_pool_mag_unlock(pool, in_softirq);
+	if (unlikely(waived)) {
+		page_pool_return_netmem(pool, waived);
+		alloc_stat_inc(pool, waive);
+	}
+	if (likely(pool->alloc.count > 0)) {
+		alloc_stat_inc(pool, mag);
+		if (from_depot)
+			alloc_stat_inc(pool, depot);
+		return pool->alloc.cache[--pool->alloc.count];
+	}
+	return 0;
 }
 
 /* At most two local magazines: copy under local protection, release outside. */
@@ -569,11 +581,6 @@ static int page_pool_init(struct page_pool *pool,
 
 	xa_init_flags(&pool->dma_mapped, XA_FLAGS_ALLOC1);
 
-	err = page_pool_mag_init(pool, ring_qsize);
-	/* Recycling through the existing ring remains valid under memory pressure. */
-	if (err)
-		pool->mag = NULL;
-
 	if (pool->slow.flags & (PP_FLAG_ALLOW_UNREADABLE_NETMEM |
 				PP_FLAG_PRIVATE_HEADERS)) {
 		const struct pp_memory_provider_params *mpp;
@@ -599,6 +606,12 @@ static int page_pool_init(struct page_pool *pool,
 			pool->mp_readable = !!(mpp->flags & PP_MP_F_READABLE);
 		}
 	}
+
+	/* Give memory-provider pools a deeper magazine depot to absorb cross-CPU ACK bursts. */
+	err = page_pool_mag_init(pool, pool->mp_ops ? max(ring_qsize, 1024U) : ring_qsize);
+	/* Recycling through the existing ring remains valid under memory pressure. */
+	if (err)
+		pool->mag = NULL;
 
 	if (pool->mp_ops) {
 		/* A provider of readable pages needs no DMA mapping. */
@@ -732,7 +745,7 @@ static noinline netmem_ref page_pool_refill_alloc_cache(struct page_pool *pool)
 		if (unlikely(!netmem))
 			break;
 
-		if (likely(netmem_is_pref_nid(netmem, pref_nid))) {
+		if (likely(pool->mp_ops || netmem_is_pref_nid(netmem, pref_nid))) {
 			pool->alloc.cache[pool->alloc.count++] = netmem;
 		} else {
 			/* NUMA mismatch;

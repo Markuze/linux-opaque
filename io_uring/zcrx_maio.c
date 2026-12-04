@@ -244,6 +244,70 @@ static int io_zcrx_kchunk_cmp(const void *a, const void *b)
 	return (ca->base_pfn > cb->base_pfn) - (ca->base_pfn < cb->base_pfn);
 }
 
+static void io_zcrx_kchunk_hash_init(struct io_zcrx_kmem *kmem)
+{
+	u32 i, nr_windows = 0, bits, size, mask;
+	bool complete = true;
+	u32 *table;
+
+	for (i = 0; i < kmem->nr_chunks; i++) {
+		const struct io_zcrx_kchunk *c = &kmem->chunks[i];
+		unsigned long first = c->base_pfn >> IO_ZCRX_CHUNK_HASH_SHIFT;
+		unsigned long last = (c->base_pfn + c->nr_pages - 1) >>
+				     IO_ZCRX_CHUNK_HASH_SHIFT;
+		unsigned long span = last - first + 1;
+
+		if (span > U32_MAX - nr_windows) {
+			nr_windows = U32_MAX;
+			break;
+		}
+		nr_windows += span;
+	}
+	if (!nr_windows)
+		return;
+	bits = clamp_t(u32, fls(max_t(u32, min_t(u32, nr_windows, 1024U) * 2, 64)),
+		       6, 11);
+	size = 1U << bits;
+	mask = size - 1;
+	table = kvmalloc_array(size, sizeof(*table), GFP_KERNEL_ACCOUNT);
+	if (!table)
+		return;
+	memset32(table, IO_ZCRX_CHUNK_HASH_EMPTY, size);
+	for (i = 0; i < kmem->nr_chunks; i++) {
+		const struct io_zcrx_kchunk *c = &kmem->chunks[i];
+		unsigned long first = c->base_pfn >> IO_ZCRX_CHUNK_HASH_SHIFT;
+		unsigned long last = (c->base_pfn + c->nr_pages - 1) >>
+				     IO_ZCRX_CHUNK_HASH_SHIFT;
+		unsigned long k;
+
+		for (k = first; k <= last; k++) {
+			u32 h = hash_long(k, bits);
+			bool placed = false;
+			u32 step;
+
+			for (step = 0; step < IO_ZCRX_CHUNK_HASH_PROBES; step++) {
+				u32 pos = (h + step) & mask;
+
+				if (table[pos] == i) {
+					placed = true;
+					break;
+				}
+				if (table[pos] == IO_ZCRX_CHUNK_HASH_EMPTY) {
+					table[pos] = i;
+					placed = true;
+					break;
+				}
+			}
+			if (!placed)
+				complete = false;
+		}
+	}
+	kmem->chunk_hash = table;
+	kmem->chunk_hash_mask = mask;
+	kmem->chunk_hash_bits = bits;
+	kmem->chunk_hash_complete = complete;
+}
+
 /*
  * Build the bookkeeping of a kernel area. The chunk table maps a page to its
  * slot. A chunk is a run of pages with consecutive page frame numbers in
@@ -337,6 +401,7 @@ int io_zcrx_kmem_init_area(struct io_zcrx_area *area)
 	}
 	sort(kmem->chunks, kmem->nr_chunks, sizeof(kmem->chunks[0]),
 	     io_zcrx_kchunk_cmp, NULL);
+	io_zcrx_kchunk_hash_init(kmem);
 #ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
 	if (nr >= HPAGE_PMD_NR) {
 		u32 nr_pmds = nr >> PMD_ORDER;
@@ -391,6 +456,7 @@ void io_zcrx_kmem_free_area(struct io_zcrx_area *area)
 	kvfree(kmem->gc_slots);
 	kvfree(kmem->state);
 	kvfree(kmem->pmd_map);
+	kvfree(kmem->chunk_hash);
 	kvfree(kmem->chunks);
 	kfree(kmem);
 	area->kmem = NULL;
@@ -718,24 +784,21 @@ static bool io_zcrx_slot_op_begin(struct io_zcrx_kmem *kmem,
 	return true;
 }
 
-/* Local arrays and cross-CPU batches hold hints, never private stock. The
- * sequence also brackets claim deltas so a drained census is exact. Deferring
- * BH prevents an interrupted task's odd claim from blocking its softirq reader.
- */
-static bool io_zcrx_slot_hints(struct io_zcrx_area *area, u32 *indices,
-			       unsigned int nr, u32 *cursor, bool take)
+static unsigned int io_zcrx_slot_hints_take_batch(struct io_zcrx_area *area,
+						  u32 *slots, unsigned int want)
 {
 	struct io_zcrx_kmem *kmem = area->kmem;
 	struct io_zcrx_slot_cpu *local;
 	struct io_zcrx_slot_cache *cache;
-	bool irq = in_serving_softirq(), got = false;
-	unsigned int i;
+	bool irq = in_serving_softirq();
+	unsigned int got = 0, batches = 0;
 	u64 seq;
 
-	if (in_hardirq() || in_nmi() ||
-	    (take && (IS_ENABLED(CONFIG_PREEMPT_RT) || IS_ENABLED(CONFIG_GENERIC_ATOMIC64)))) {
-		zcrx_diag(maio_diag(kmem), HINT_CONTEXT, 0);
-		return false;
+	if (!want || in_hardirq() || in_nmi() ||
+	    IS_ENABLED(CONFIG_PREEMPT_RT) || IS_ENABLED(CONFIG_GENERIC_ATOMIC64)) {
+		if (want)
+			zcrx_diag(maio_diag(kmem), HINT_CONTEXT, 0);
+		return 0;
 	}
 	if (irq) {
 		local_lock_nested_bh(&kmem->cpu->irq_lock);
@@ -748,49 +811,36 @@ static bool io_zcrx_slot_hints(struct io_zcrx_area *area, u32 *indices,
 	}
 	local = this_cpu_ptr(kmem->cpu);
 	cache = irq ? &local->irq : &local->task;
-	if (take) {
-		bool batched = false;
-
-		if (!io_zcrx_slot_op_begin(kmem, cache, &seq, true))
-			goto out;
-		*cursor = cache->cursor;
-		/* At most the local hints and one remote batch per fast attempt. */
-again:
-		while (cache->count) {
+	if (!io_zcrx_slot_op_begin(kmem, cache, &seq, true))
+		goto out;
+	/*
+	 * Claim local hints and bounded remote batches under one publish_seq
+	 * bracket and one smp_mb(), mirroring io_zcrx_slot_fast_publish_batch().
+	 */
+	while (got < want) {
+		while (got < want && cache->count) {
 			u32 idx = cache->slots[--cache->count];
 
 			if (zcrx_diag_cas(maio_diag(kmem), HINT_CAS, cmpxchg,
 					  &kmem->state[idx], IO_ZCRX_KSLOT_FREE,
-					  IO_ZCRX_KSLOT_OWNED) == IO_ZCRX_KSLOT_FREE) {
-				*indices = idx;
-				zcrx_diag_do(maio_diag(kmem), HINT_CLAIM_WRITE,
-					     WRITE_ONCE(cache->claimed,
-							zcrx_diag_read(maio_diag(kmem), HINT_CLAIM_READ,
-								       READ_ONCE(cache->claimed)) + 1));
-				got = true;
-				break;
-			}
+					  IO_ZCRX_KSLOT_OWNED) == IO_ZCRX_KSLOT_FREE)
+				slots[got++] = idx;
 		}
-		if (!got && !batched && io_zcrx_cache_batch(kmem, cache)) {
-			batched = true;
-			goto again;
-		}
-		zcrx_diag_do(maio_diag(kmem), HINT_SEQ_EVEN,
-			     atomic64_set_release(&cache->publish_seq, seq + 2));
-	} else {
-		if (cursor)
-			cache->cursor = *cursor;
-		for (i = 0; i < nr; i++) {
-			if (!cursor) {
-				io_zcrx_cache_return(kmem, cache, indices[i]);
-				continue;
-			}
-			/* Dropping a hint cannot drop capacity. Keep the latest return. */
-			if (cache->count == IO_ZCRX_SLOT_HINTS)
-				cache->count--;
-			cache->slots[cache->count++] = indices[i];
-		}
+		if (got == want)
+			break;
+		if (batches >= 2 && got >= want / 2)
+			break;
+		if (batches >= 4 || !io_zcrx_cache_batch(kmem, cache))
+			break;
+		batches++;
 	}
+	if (got)
+		zcrx_diag_do(maio_diag(kmem), HINT_CLAIM_WRITE,
+			     WRITE_ONCE(cache->claimed,
+					zcrx_diag_read(maio_diag(kmem), HINT_CLAIM_READ,
+						       READ_ONCE(cache->claimed)) + got));
+	zcrx_diag_do(maio_diag(kmem), HINT_SEQ_EVEN,
+		     atomic64_set_release(&cache->publish_seq, seq + 2));
 out:
 	if (irq) {
 		zcrx_diag(maio_diag(kmem), HINT_IRQ_UNLOCK, 0);
@@ -802,6 +852,57 @@ out:
 		local_bh_enable();
 	}
 	return got;
+}
+
+/* Local arrays and cross-CPU batches hold hints, never private stock. The
+ * sequence also brackets claim deltas so a drained census is exact. Deferring
+ * BH prevents an interrupted task's odd claim from blocking its softirq reader.
+ */
+static void io_zcrx_slot_hints_push(struct io_zcrx_area *area, u32 *indices,
+				    unsigned int nr, u32 *cursor)
+{
+	struct io_zcrx_kmem *kmem = area->kmem;
+	struct io_zcrx_slot_cpu *local;
+	struct io_zcrx_slot_cache *cache;
+	bool irq = in_serving_softirq();
+	unsigned int i;
+
+	if (in_hardirq() || in_nmi()) {
+		zcrx_diag(maio_diag(kmem), HINT_CONTEXT, 0);
+		return;
+	}
+	if (irq) {
+		local_lock_nested_bh(&kmem->cpu->irq_lock);
+		zcrx_diag(maio_diag(kmem), HINT_IRQ_LOCK, 0);
+	} else {
+		local_bh_disable();
+		zcrx_diag(maio_diag(kmem), HINT_BH_DISABLE, 0);
+		local_lock(&kmem->cpu->task_lock);
+		zcrx_diag(maio_diag(kmem), HINT_TASK_LOCK, 0);
+	}
+	local = this_cpu_ptr(kmem->cpu);
+	cache = irq ? &local->irq : &local->task;
+	if (cursor)
+		cache->cursor = *cursor;
+	for (i = 0; i < nr; i++) {
+		if (!cursor) {
+			io_zcrx_cache_return(kmem, cache, indices[i]);
+			continue;
+		}
+		/* Dropping a hint cannot drop capacity. Keep the latest return. */
+		if (cache->count == IO_ZCRX_SLOT_HINTS)
+			cache->count--;
+		cache->slots[cache->count++] = indices[i];
+	}
+	if (irq) {
+		zcrx_diag(maio_diag(kmem), HINT_IRQ_UNLOCK, 0);
+		local_unlock_nested_bh(&kmem->cpu->irq_lock);
+	} else {
+		zcrx_diag(maio_diag(kmem), HINT_TASK_UNLOCK, 0);
+		local_unlock(&kmem->cpu->task_lock);
+		zcrx_diag(maio_diag(kmem), HINT_BH_ENABLE, 0);
+		local_bh_enable();
+	}
 }
 
 /* Never wrap an epoch: a saturated slot refuses future GC quarantines.
@@ -831,7 +932,7 @@ static void io_zcrx_slot_publish(struct io_zcrx_area *area, u32 idx)
 	zcrx_diag_do(area_diag(area), LOCKED_FREE_PUBLISH,
 		     /* A claim acquiring FREE must observe the new epoch. */
 		     smp_store_release(&area->kmem->state[idx], IO_ZCRX_KSLOT_FREE));
-	io_zcrx_slot_hints(area, &idx, 1, NULL, false);
+	io_zcrx_slot_hints_push(area, &idx, 1, NULL);
 }
 
 /* Track fast publishers locally so a cold scanner cannot miss a return behind
@@ -1780,30 +1881,46 @@ static void io_zcrx_kmem_episode(struct io_zcrx_ifq *ifq, bool got_page,
 }
 
 /* A FREE hint can have been taken remotely, or pinned since publication.
- * Claim first, then recheck quiet before assigning a pool or a copy unit.
+ * Claim in one batch, then recheck quiet before assigning a pool or a copy unit.
  */
-static bool io_zcrx_slot_usable(struct io_zcrx_area *area, u32 idx)
+static unsigned int io_zcrx_kmem_take_batch(struct io_zcrx_area *area,
+					    u32 *slots, unsigned int want)
 {
-	if (likely(!zcrx_diag_read(area_diag(area), USABLE_CLOSED_READ,
-				   READ_ONCE(area->kmem->closed)) &&
-		   page_pool_page_is_quiet(area->mem.pages[idx])))
-		return true;
-	io_zcrx_kmem_return_slot(area, idx);
-	return false;
-}
+	u32 bad[32];
+	unsigned int got = 0, tries = 2;
 
-static bool io_zcrx_kmem_take_slot(struct io_zcrx_area *area, u32 *slot)
-{
-	u32 cursor = 0;
-	unsigned int tries = IO_ZCRX_SLOT_HINTS;
+	if (unlikely(!want || zcrx_diag_read(area_diag(area), TAKE_CLOSED_READ,
+					     READ_ONCE(area->kmem->closed))))
+		return 0;
+	while (got < want && tries--) {
+		unsigned int need = want - got;
+		unsigned int n, i, out = got, nr_bad = 0;
 
-	if (unlikely(zcrx_diag_read(area_diag(area), TAKE_CLOSED_READ,
-				    READ_ONCE(area->kmem->closed))))
-		return false;
-	while (tries-- && io_zcrx_slot_hints(area, slot, 1, &cursor, true))
-		if (io_zcrx_slot_usable(area, *slot))
-			return true;
-	return false;
+		n = io_zcrx_slot_hints_take_batch(area, slots + got, need);
+		if (!n)
+			break;
+		for (i = 0; i < n; i++) {
+			u32 idx = slots[got + i];
+
+			if (likely(!zcrx_diag_read(area_diag(area), USABLE_CLOSED_READ,
+						   READ_ONCE(area->kmem->closed)) &&
+				   page_pool_page_is_quiet(area->mem.pages[idx]))) {
+				slots[out++] = idx;
+			} else {
+				bad[nr_bad++] = idx;
+				if (unlikely(nr_bad == ARRAY_SIZE(bad))) {
+					io_zcrx_kmem_return_slots(area, bad, nr_bad);
+					nr_bad = 0;
+				}
+			}
+		}
+		if (unlikely(nr_bad))
+			io_zcrx_kmem_return_slots(area, bad, nr_bad);
+		got = out;
+		if (n < need)
+			break;
+	}
+	return got;
 }
 
 static bool io_zcrx_kmem_scan_seq(struct io_zcrx_area *area, bool begin)
@@ -1946,7 +2063,7 @@ io_zcrx_stock_take_leaf(struct io_zcrx_area *area, u32 *slots, unsigned int want
 	}
 	io_zcrx_slot_stat(IO_ZCRX_S_STATE_READ, reads);
 	if (nr_hints)
-		io_zcrx_slot_hints(area, hints, nr_hints, &idx, false);
+		io_zcrx_slot_hints_push(area, hints, nr_hints, &idx);
 	else if (gated)
 		io_zcrx_stock_clear(kmem, leaf);
 	return got;
@@ -2089,10 +2206,10 @@ static unsigned int io_zcrx_kmem_take(struct io_zcrx_area *area, u32 *slots,
 	bool gated = false;
 
 	zcrx_diag(maio_diag(kmem), TAKE, want);
-	while (got < want && io_zcrx_kmem_take_slot(area, &slots[got]))
-		got++;
-	if (got < want && !zcrx_diag_read(maio_diag(kmem), TAKE_SLOW_CLOSED,
-					  READ_ONCE(kmem->closed))) {
+	got = io_zcrx_kmem_take_batch(area, slots, want);
+	if ((!got || got < want / 4) &&
+	    !zcrx_diag_read(maio_diag(kmem), TAKE_SLOW_CLOSED,
+			    READ_ONCE(kmem->closed))) {
 		bool retry;
 
 		do {
@@ -2163,14 +2280,16 @@ static unsigned int io_zcrx_kmem_refill_fast(struct page_pool *pp,
 					     unsigned int to_alloc)
 {
 	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
-	unsigned int got = 0;
-	u32 idx;
+	u32 slots[PP_ALLOC_CACHE_REFILL];
+	unsigned int i, got;
 
-	while (got < to_alloc && io_zcrx_kmem_take_slot(area, &idx)) {
-		struct page *page = area->mem.pages[idx];
+	got = io_zcrx_kmem_take_batch(area, slots,
+				      min_t(unsigned int, to_alloc, ARRAY_SIZE(slots)));
+	for (i = 0; i < got; i++) {
+		struct page *page = area->mem.pages[slots[i]];
 
 		net_mp_page_set_page_pool(pp, page);
-		netmems[got++] = page_to_netmem(page);
+		netmems[i] = page_to_netmem(page);
 	}
 	return got;
 }

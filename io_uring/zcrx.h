@@ -4,6 +4,7 @@
 
 #include <linux/io_uring_types.h>
 #include <linux/dma-buf.h>
+#include <linux/hash.h>
 #include <linux/mm.h>
 #include <linux/local_lock.h>
 #include <linux/socket.h>
@@ -88,6 +89,9 @@ struct io_zcrx_gc_slot {
 #define IO_ZCRX_STOCK_LEVELS 6
 #define IO_ZCRX_COLD_PASSES 2
 #define IO_ZCRX_DRAIN_POLLS 4
+#define IO_ZCRX_CHUNK_HASH_SHIFT	(PAGE_SHIFT < 21 ? 21 - PAGE_SHIFT : 0)
+#define IO_ZCRX_CHUNK_HASH_PROBES	4
+#define IO_ZCRX_CHUNK_HASH_EMPTY	U32_MAX
 
 enum io_zcrx_slot_stat {
 	IO_ZCRX_S_RETURN,
@@ -160,6 +164,11 @@ struct io_zcrx_kmem {
 	/* Sorted by base_pfn. Never changes after the area is created. */
 	struct io_zcrx_kchunk	*chunks;
 	u32			nr_chunks;
+	/* Open-addressed 2 MiB PFN-window index into chunks[]. Immutable after setup. */
+	u32			*chunk_hash;
+	u32			chunk_hash_mask;
+	u8			chunk_hash_bits;
+	bool			chunk_hash_complete;
 	/* One bit per PMD-aligned 2 MiB slot window with contiguous aligned PFNs. */
 	unsigned long		*pmd_map;
 	/* Per-slot authority. LIMBO/token changes additionally hold alloc_lock. */
@@ -398,6 +407,29 @@ static inline bool io_zcrx_kmem_lookup(const struct io_zcrx_area *area,
 		if (likely(pfn - chunk->base_pfn < chunk->nr_pages)) {
 			*slot = chunk->first_slot + (pfn - chunk->base_pfn);
 			return true;
+		}
+	}
+	if (likely(kmem->chunk_hash)) {
+		u32 mask = kmem->chunk_hash_mask;
+		u32 h = hash_long(pfn >> IO_ZCRX_CHUNK_HASH_SHIFT,
+				  kmem->chunk_hash_bits);
+		u32 step;
+
+		for (step = 0; step < IO_ZCRX_CHUNK_HASH_PROBES; step++) {
+			u32 idx = kmem->chunk_hash[(h + step) & mask];
+			const struct io_zcrx_kchunk *chunk;
+
+			if (idx == IO_ZCRX_CHUNK_HASH_EMPTY) {
+				if (likely(kmem->chunk_hash_complete))
+					return false;
+				break;
+			}
+			chunk = &kmem->chunks[idx];
+			if (pfn - chunk->base_pfn < chunk->nr_pages) {
+				raw_cpu_write(kmem->cpu->last_chunk, idx);
+				*slot = chunk->first_slot + (pfn - chunk->base_pfn);
+				return true;
+			}
 		}
 	}
 	return __io_zcrx_kmem_lookup_slow(area, pfn, slot);
