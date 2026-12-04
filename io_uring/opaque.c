@@ -132,13 +132,26 @@ int io_opaque_setup_attach(enum io_opaque_setup_site site, struct magazine_depot
 				    IO_OPAQUE_SETUP_GFP_AT(site, IO_OPAQUE_SETUP_GFP));
 }
 
+#define IO_OPAQUE_REQ_POOL_MIN		16U
+#define IO_OPAQUE_REQ_POOL_MAX		131072U
+#define IO_OPAQUE_REQ_FRAME_POOL_MAX	1024U
+#define IO_OPAQUE_REQ_VEC_POOL_MAX	1024U
+
 struct io_opaque_req_pool {
 	struct magazine_depot depot;
 	struct magazine_user user;
 	struct io_opaque_req *ops;
 	void *frames;
 	void *vectors;
+	u32 *free_frames;
+	u32 *free_vectors;
 	unsigned int nr;
+	unsigned int nr_frames;
+	unsigned int frames_avail;
+	unsigned int frames_used;
+	unsigned int nr_vectors;
+	unsigned int vectors_avail;
+	unsigned int vectors_used;
 };
 
 /* Registered vectors hold entries and pins; their bvec cursor is request-local. */
@@ -148,53 +161,145 @@ struct io_opaque_req_pool {
 	__alignof__(struct io_opaque_vec))
 
 static int io_opaque_req_pool_attach(struct magazine_depot *depot,
-					       struct magazine_user *user)
+				     struct magazine_user *user)
 {
 	return io_opaque_setup_attach(IO_OPAQUE_SETUP_REQ_USER, depot, user);
 }
 
+static void *io_opaque_frame_get(struct io_ring_ctx *ctx)
+{
+	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
+	u32 idx;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	if (WARN_ON_ONCE(!pool) || !pool->frames_avail)
+		return NULL;
+	idx = pool->free_frames[--pool->frames_avail];
+	pool->frames_used++;
+	return pool->frames + (size_t)idx * IORING_OPAQUE_FRAME_MAX;
+}
+
+static void io_opaque_frame_put(struct io_ring_ctx *ctx, void *frame)
+{
+	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
+	unsigned long offset;
+	u32 idx;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	if (WARN_ON_ONCE(!pool || !frame))
+		return;
+	offset = (unsigned long)frame - (unsigned long)pool->frames;
+	if (WARN_ON_ONCE(offset >= array_size(pool->nr_frames, IORING_OPAQUE_FRAME_MAX) ||
+			 offset % IORING_OPAQUE_FRAME_MAX))
+		return;
+	idx = offset / IORING_OPAQUE_FRAME_MAX;
+	if (WARN_ON_ONCE(!pool->frames_used || pool->frames_avail >= pool->nr_frames))
+		return;
+	pool->frames_used--;
+	pool->free_frames[pool->frames_avail++] = idx;
+}
+
+static struct io_opaque_vec *io_opaque_vec_get(struct io_ring_ctx *ctx)
+{
+	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
+	u32 idx;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	if (WARN_ON_ONCE(!pool) || !pool->vectors_avail)
+		return NULL;
+	idx = pool->free_vectors[--pool->vectors_avail];
+	pool->vectors_used++;
+	return pool->vectors + (size_t)idx * IO_OPAQUE_VEC_SLOT_SIZE;
+}
+
+static void io_opaque_vec_put(struct io_ring_ctx *ctx, struct io_opaque_vec *vec)
+{
+	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
+	unsigned long offset;
+	u32 idx;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	if (WARN_ON_ONCE(!pool || !vec))
+		return;
+	offset = (unsigned long)vec - (unsigned long)pool->vectors;
+	if (WARN_ON_ONCE(offset >= array_size(pool->nr_vectors, IO_OPAQUE_VEC_SLOT_SIZE) ||
+			 offset % IO_OPAQUE_VEC_SLOT_SIZE))
+		return;
+	idx = offset / IO_OPAQUE_VEC_SLOT_SIZE;
+	if (WARN_ON_ONCE(!pool->vectors_used || pool->vectors_avail >= pool->nr_vectors))
+		return;
+	pool->vectors_used--;
+	pool->free_vectors[pool->vectors_avail++] = idx;
+}
+
 /*
- * One fixed pool per submitting ring, shared by its registered stores. SQ
- * entries bound its size, not the number of inflight requests: applications
- * exceeding this capacity receive -ENOMEM and can retry after a completion.
- * The frames occupy nr * IORING_OPAQUE_FRAME_MAX bytes of accounted ring
- * metadata, separate from the store's backing limit and logical frame charge.
+ * One fixed pool per submitting ring, shared by its registered stores.
+ * Lightweight request descriptors scale with SQ entries (up to 4x, capped at
+ * IO_OPAQUE_REQ_POOL_MAX) so rings can keep many persistent collectors and
+ * arm requests in flight, while heavy framing and vector buffers live in
+ * bounded decoupled sub-pools checked out on demand. Applications exceeding
+ * any pool's capacity receive -ENOMEM and can retry after a completion.
  */
 int io_opaque_req_pool_init(struct io_ring_ctx *ctx)
 {
 	struct io_opaque_req_pool *pool;
 	unsigned long *seed;
-	unsigned int i, nr = max(16U, ctx->sq_entries);
+	unsigned int nr = max_t(u32, IO_OPAQUE_REQ_POOL_MIN,
+				min_t(u32, ctx->sq_entries,
+				      IO_OPAQUE_REQ_POOL_MAX / 4U) * 4U);
+	unsigned int nr_frames = clamp_t(u32, ctx->sq_entries,
+					 IO_OPAQUE_REQ_POOL_MIN,
+					 IO_OPAQUE_REQ_FRAME_POOL_MAX);
+	unsigned int nr_vectors = clamp_t(u32, ctx->sq_entries,
+					  IO_OPAQUE_REQ_POOL_MIN,
+					  IO_OPAQUE_REQ_VEC_POOL_MAX);
+	unsigned int i;
 	int ret = -ENOMEM;
 
 	lockdep_assert_held(&ctx->uring_lock);
 	if (ctx->opaque_reqs)
 		return 0;
-	if (array_size(nr, IORING_OPAQUE_FRAME_MAX) > INT_MAX ||
-	    array_size(nr, IO_OPAQUE_VEC_SLOT_SIZE) > INT_MAX ||
-	    array_size(nr, sizeof(*pool->ops)) > INT_MAX ||
-	    array_size(nr, sizeof(*seed)) > INT_MAX)
+	if (array_size(nr, sizeof(*pool->ops)) > INT_MAX ||
+	    array_size(nr, sizeof(*seed)) > INT_MAX ||
+	    array_size(nr_frames, IORING_OPAQUE_FRAME_MAX) > INT_MAX ||
+	    array_size(nr_vectors, IO_OPAQUE_VEC_SLOT_SIZE) > INT_MAX)
 		return -ENOMEM;
 	pool = io_opaque_setup_alloc(IO_OPAQUE_SETUP_REQ_HEADER, sizeof(*pool),
 				     IO_OPAQUE_SETUP_KMZERO);
 	if (!pool)
 		return -ENOMEM;
-	pool->ops = io_opaque_setup_calloc(IO_OPAQUE_SETUP_REQ_OPS, nr, sizeof(*pool->ops));
+	pool->ops = io_opaque_setup_calloc(IO_OPAQUE_SETUP_REQ_OPS, nr,
+					   sizeof(*pool->ops));
 	if (!pool->ops)
 		goto free_pool;
 	pool->frames = io_opaque_setup_calloc(IO_OPAQUE_SETUP_REQ_FRAMES,
-					      nr, IORING_OPAQUE_FRAME_MAX);
+					      nr_frames, IORING_OPAQUE_FRAME_MAX);
 	if (!pool->frames)
 		goto free_ops;
 	pool->vectors = io_opaque_setup_calloc(IO_OPAQUE_SETUP_REQ_VECTORS,
-					       nr, IO_OPAQUE_VEC_SLOT_SIZE);
+					       nr_vectors, IO_OPAQUE_VEC_SLOT_SIZE);
 	if (!pool->vectors)
 		goto free_frames;
+	pool->free_frames = io_opaque_setup_array(IO_OPAQUE_SETUP_REQ_FRAME_STACK,
+						  nr_frames,
+						  sizeof(*pool->free_frames));
+	if (!pool->free_frames)
+		goto free_vectors;
+	pool->free_vectors = io_opaque_setup_array(IO_OPAQUE_SETUP_REQ_VEC_STACK,
+						   nr_vectors,
+						   sizeof(*pool->free_vectors));
+	if (!pool->free_vectors)
+		goto free_frame_stack;
 	seed = io_opaque_setup_array(IO_OPAQUE_SETUP_REQ_SEED, nr, sizeof(*seed));
 	if (!seed)
-		goto free_vectors;
-	for (i = 0; i < nr; i++) {
-		struct io_opaque_vec *vec = pool->vectors + i * IO_OPAQUE_VEC_SLOT_SIZE;
+		goto free_vec_stack;
+	for (i = 0; i < nr; i++)
+		seed[i] = i;
+	for (i = 0; i < nr_frames; i++)
+		pool->free_frames[i] = i;
+	for (i = 0; i < nr_vectors; i++) {
+		struct io_opaque_vec *vec = pool->vectors +
+					    (size_t)i * IO_OPAQUE_VEC_SLOT_SIZE;
 
 		vec->cap_nr = IORING_OPAQUE_SEND_VEC_MAX;
 		vec->cap_segs = 0; /* No complete body array in a registered block. */
@@ -202,20 +307,30 @@ int io_opaque_req_pool_init(struct io_ring_ctx *ctx)
 		vec->ent = (void *)(vec + 1);
 		vec->pin = (void *)(vec->ent + vec->cap_nr);
 		vec->bv = NULL;
-		seed[i] = i;
+		pool->free_vectors[i] = i;
 	}
 	ret = io_opaque_setup_depot(IO_OPAQUE_SETUP_REQ_DEPOT, &pool->depot, seed, nr, 32);
 	io_opaque_setup_free(seed);
 	if (ret)
-		goto free_vectors;
+		goto free_vec_stack;
 	ret = io_opaque_req_pool_attach(&pool->depot, &pool->user);
 	if (ret)
 		goto free_depot;
 	pool->nr = nr;
+	pool->nr_frames = nr_frames;
+	pool->frames_avail = nr_frames;
+	pool->frames_used = 0;
+	pool->nr_vectors = nr_vectors;
+	pool->vectors_avail = nr_vectors;
+	pool->vectors_used = 0;
 	ctx->opaque_reqs = pool;
 	return 0;
 free_depot:
 	magazine_depot_destroy(&pool->depot);
+free_vec_stack:
+	io_opaque_setup_free(pool->free_vectors);
+free_frame_stack:
+	io_opaque_setup_free(pool->free_frames);
 free_vectors:
 	io_opaque_setup_free(pool->vectors);
 free_frames:
@@ -236,11 +351,16 @@ void io_opaque_cache_free(struct io_ring_ctx *ctx)
 		return;
 	WARN_ON_ONCE(magazine_local_available(&pool->user) +
 		     magazine_depot_available(&pool->depot) != pool->nr);
+	WARN_ON_ONCE(pool->frames_used != 0 || pool->vectors_used != 0 ||
+		     pool->frames_avail != pool->nr_frames ||
+		     pool->vectors_avail != pool->nr_vectors);
 	magazine_user_detach(&pool->user);
 	WARN_ON_ONCE(magazine_depot_destroy(&pool->depot));
 	for (i = 0; i < pool->nr; i++)
 		if (pool->ops[i].vec && !pool->ops[i].vec->pooled)
 			kvfree(pool->ops[i].vec);
+	io_opaque_setup_free(pool->free_vectors);
+	io_opaque_setup_free(pool->free_frames);
 	io_opaque_setup_free(pool->vectors);
 	io_opaque_setup_free(pool->frames);
 	io_opaque_setup_free(pool->ops);
@@ -3574,13 +3694,18 @@ struct io_opaque_req *io_opaque_req_alloc(struct io_kiocb *req,
 
 /*
  * Cleanup, including io-wq completions, is serialized by the submitting ring's
- * uring_lock. The vector block stays with its descriptor until ring teardown.
+ * uring_lock. Pooled frame and vector buffers are returned to their decoupled
+ * sub-pools before releasing the request descriptor.
  */
 static void io_opaque_req_free(struct io_ring_ctx *ctx, struct io_opaque_req *op)
 {
 	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
 
 	lockdep_assert_held(&ctx->uring_lock);
+	if (WARN_ON_ONCE(op->vec && op->vec->pooled)) {
+		io_opaque_vec_put(ctx, op->vec);
+		op->vec = NULL;
+	}
 	io_opaque_registration_put(op->registration);
 	op->registration = NULL;
 	WARN_ON_ONCE(!magazine_give(&pool->user, op - pool->ops));
@@ -7496,7 +7621,10 @@ void io_opaque_send_cleanup(struct io_kiocb *req)
 	}
 	if (op->tx)
 		io_opaque_tx_put(op);
-	op->framing = NULL; /* The submitting ring owns the slot until teardown. */
+	if (op->framing) {
+		io_opaque_frame_put(req->ctx, op->framing);
+		op->framing = NULL;
+	}
 	if (op->frame_charge)
 		io_opaque_uncharge_frame(store, op->frame_charge, op->frame_reserved);
 	if (unlikely(op->vec))
@@ -7581,22 +7709,22 @@ static int io_opaque_frame_import(struct io_opaque_req *op)
 		    op->total_length > INT_MAX)
 			return -EINVAL;
 		if (bytes) {
-			struct io_opaque_req_pool *pool = op->req->ctx->opaque_reqs;
-			unsigned long offset;
+			void *framing;
 
-			/* Never fall back to a runtime allocation for a registered ring. */
-			if (WARN_ON_ONCE(!pool))
-				return -ENOMEM;
-			offset = (unsigned long)op - (unsigned long)pool->ops;
-			if (WARN_ON_ONCE(offset >= array_size(pool->nr, sizeof(*op)) ||
-					 offset % sizeof(*op)))
-				return -ENOMEM;
+			if (WARN_ON_ONCE(op->framing))
+				return -EIO;
 			charge = kmalloc_size_roundup(bytes);
 			if (!io_opaque_charge_frame(op->store, charge, &op->frame_reserved))
 				return -ENOBUFS;
+			/* Never fall back to a runtime allocation for a registered ring. */
+			framing = io_opaque_frame_get(op->req->ctx);
+			if (!framing) {
+				io_opaque_uncharge_frame(op->store, charge,
+							 op->frame_reserved);
+				return -ENOMEM;
+			}
 			op->frame_charge = charge;
-			op->framing = pool->frames + (offset / sizeof(*op)) *
-						 IORING_OPAQUE_FRAME_MAX;
+			op->framing = framing;
 			if ((frame.prefix_length &&
 			     io_opaque_copy_from_user_vm(op->framing,
 							 u64_to_user_ptr(frame.prefix),
@@ -7655,9 +7783,10 @@ static inline bool io_opaque_vec_fits(const struct io_opaque_vec *vec, u32 nr, u
 static int io_opaque_vec_grow(struct io_opaque_req *op, u32 nr, u32 segs, u32 keep)
 {
 	struct io_opaque_vec *old = op->vec, *vec;
-	struct io_opaque_req_pool *pool = op->req && op->req->ctx ?
-					   op->req->ctx->opaque_reqs : NULL;
+	struct io_ring_ctx *ctx = op->req ? op->req->ctx : NULL;
+	struct io_opaque_req_pool *pool = ctx ? ctx->opaque_reqs : NULL;
 	unsigned long offset = pool ? (unsigned long)op - (unsigned long)pool->ops : 0;
+
 	lockdep_assert_not_held(&op->store->tables);
 	if (io_opaque_vec_fits(old, nr, segs))
 		return 0;
@@ -7665,11 +7794,18 @@ static int io_opaque_vec_grow(struct io_opaque_req *op, u32 nr, u32 segs, u32 ke
 		if (WARN_ON_ONCE(old) || nr > IORING_OPAQUE_SEND_VEC_MAX ||
 		    segs > IO_OPAQUE_SEND_VEC_SEGS)
 			return -ENOMEM;
-		vec = pool->vectors + (offset / sizeof(*op)) * IO_OPAQUE_VEC_SLOT_SIZE;
+		vec = io_opaque_vec_get(ctx);
+		if (!vec)
+			return -ENOMEM;
 		vec->nr = 0;
 		vec->nr_segs = 0;
 		vec->pinned = 0;
 		vec->max_len = 0;
+		vec->cursor_entry = 0;
+		vec->cursor_offset = 0;
+		vec->cursor_extent = NULL;
+		vec->cursor_ext_off = 0;
+		vec->cursor_ext_rem = 0;
 		op->vec = vec;
 		return 0;
 	}
@@ -7785,18 +7921,20 @@ static void io_opaque_vec_release(struct io_opaque_req *op)
 }
 
 /*
- * Request cleanup: release what a vectored send pinned and let go of the block
- * unless the request takes it back to the cache. A big block is not worth
- * keeping, and under KASAN an entry in the cache is cleared when it is taken,
- * which would leak it.
+ * Request cleanup: release what a vectored send pinned and return a pooled
+ * vector block to the ring's decoupled sub-pool so idle request descriptors do
+ * not pin heavy vector buffers.
  */
 static void io_opaque_vec_cleanup(struct io_opaque_req *op)
 {
 	struct io_opaque_vec *vec = op->vec;
 
 	io_opaque_vec_release(op);
-	if (vec->pooled)
+	if (vec->pooled) {
+		io_opaque_vec_put(op->req->ctx, vec);
+		op->vec = NULL;
 		return;
+	}
 	if (IS_ENABLED(CONFIG_KASAN) || vec->cap_nr > IO_VEC_CACHE_SOFT_CAP ||
 	    vec->cap_segs > IO_VEC_CACHE_SOFT_CAP) {
 		kvfree(vec);
@@ -10638,6 +10776,7 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 	struct io_opaque_req *op = req->async_data;
 	struct socket *sock = sock_from_file(req->file);
 	struct bio_vec inline_bv[DIV_ROUND_UP(65507, PAGE_SIZE) + 1], *bv = inline_bv;
+	void *frame_buf = NULL;
 	struct sockaddr_in destination = op->destination;
 	struct msghdr msg = {};
 	struct io_opaque_msg_ubuf mub = {};
@@ -10683,20 +10822,16 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 		goto finish;
 	}
 	if (data->nr > capacity) {
-		struct io_opaque_req_pool *pool = req->ctx->opaque_reqs;
-		unsigned long offset;
-
-		if (!pool) {
+		if (!req->ctx->opaque_reqs) {
 			ret = -EMSGSIZE;
 			goto finish;
 		}
-		offset = (unsigned long)op - (unsigned long)pool->ops;
-		if (WARN_ON_ONCE(offset >= array_size(pool->nr, sizeof(*op)) ||
-				 offset % sizeof(*op))) {
-			ret = -EIO;
+		frame_buf = io_opaque_frame_get(req->ctx);
+		if (!frame_buf) {
+			ret = -ENOMEM;
 			goto finish;
 		}
-		bv = pool->frames + (offset / sizeof(*op)) * IORING_OPAQUE_FRAME_MAX;
+		bv = frame_buf;
 		capacity = IORING_OPAQUE_FRAME_MAX / sizeof(*bv);
 	}
 	for (extent = io_opaque_data_first(data); extent;
@@ -10784,6 +10919,10 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 			trace_sock_send_length(sock->sk, ret, 0);
 	}
 	io_ring_submit_lock(req->ctx, issue_flags);
+	if (frame_buf) {
+		io_opaque_frame_put(req->ctx, frame_buf);
+		frame_buf = NULL;
+	}
 	if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK) &&
 	    !(req->flags & REQ_F_NOWAIT)) {
 		io_ring_submit_unlock(req->ctx, issue_flags);
@@ -10809,6 +10948,8 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 		ret = -EIO;
 	}
 finish:
+	if (frame_buf)
+		io_opaque_frame_put(req->ctx, frame_buf);
 	if (ret == -ERESTARTSYS)
 		ret = -EINTR;
 	if (ret < 0)
