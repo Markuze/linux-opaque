@@ -973,7 +973,7 @@ static struct io_opaque_extent *io_opaque_extent_make(struct io_opaque_store *st
 	chunk->extent.length = length;
 	chunk->extent.embedded = true;
 	INIT_LIST_HEAD(&chunk->extent.list);
-	atomic_long_inc(&store->extents);
+	percpu_counter_inc(&store->extents);
 	return &chunk->extent;
 uncharge_memcg:
 	if (memcg)
@@ -1109,12 +1109,18 @@ static void io_opaque_backing_get(struct io_opaque_backing *backing)
 	refcount_inc(&backing->refs);
 }
 
-/* Absence of a tag, mapping or extra ref is not a private-ownership proof. */
-static bool io_opaque_release_private(struct io_opaque_store *store,
-				      struct io_opaque_backing *backing)
+/*
+ * Fast lockless metadata-pin release is valid for any non-MAIO, non-area,
+ * settled root with a single extent reference.  Concurrent sharing
+ * (io_opaque_backing_get) or handoff tagging (io_opaque_handoff_tags) sets
+ * IO_OPAQUE_RELEASE_SERIALIZED in release_state before publishing, forcing
+ * prepare and done onto transient_lock.
+ */
+static bool io_opaque_release_fast(struct io_opaque_store *store,
+				   struct io_opaque_backing *backing)
 {
-	return backing->block_private && !store->maio && !backing->area &&
-	       backing->ref == IO_OPAQUE_REF_UNIT && backing->units == 1 &&
+	return !store->maio && !backing->area &&
+	       backing->ref != IO_OPAQUE_REF_PENDING &&
 	       refcount_read(&backing->refs) == 1;
 }
 
@@ -1231,7 +1237,6 @@ static u64 io_opaque_extent_release(struct io_opaque_store *store, struct io_opa
 		else
 			own = chunk->block;
 	}
-	atomic_long_dec(&store->extents);
 	/*
 	 * The chunk of a secondary extent is all that the extent was. The backing is another
 	 * chunk's, and this extent still holds it.
@@ -1239,42 +1244,38 @@ static u64 io_opaque_extent_release(struct io_opaque_store *store, struct io_opa
 	if (own)
 		charge += io_opaque_block_put(own, 1);
 	if (!refcount_dec_not_one(&backing->refs)) {
-		if (atomic64_read(&backing->release_state) & IO_OPAQUE_RELEASE_SERIALIZED) {
-			if (backing->gc_released && backing->ref != IO_OPAQUE_REF_PENDING) {
-				struct io_opaque_handoff *wake = NULL, *handoff = NULL;
-				u64 memcg_charge, done_charge;
-				bool recycle;
+		if ((atomic64_read(&backing->release_state) & IO_OPAQUE_RELEASE_SERIALIZED) &&
+		    backing->gc_released && backing->ref != IO_OPAQUE_REF_PENDING) {
+			struct io_opaque_handoff *wake = NULL, *handoff = NULL;
+			u64 memcg_charge, done_charge;
+			bool recycle;
 
-				spin_lock(&store->transient_lock);
-				last = refcount_dec_and_test(&backing->refs);
-				memcg_charge = (last && backing->accounted) ?
-					       backing->charge : 0;
-				done_charge = io_opaque_backing_done_locked(store, backing, last,
-									    &wake, &handoff,
-									    &recycle);
-				spin_unlock(&store->transient_lock);
-				if (memcg_charge)
-					io_opaque_memcg_uncharge(store, memcg_charge);
-				if (wake) {
-					wake_up_all(&wake->wait);
-					io_opaque_handoff_put(store, wake);
-				}
-				charge += done_charge;
-				if (recycle) {
-					io_opaque_handoff_put(store, handoff);
-					charge += io_opaque_backing_recycle(store, backing);
-				}
-				return charge;
-			}
 			spin_lock(&store->transient_lock);
 			last = refcount_dec_and_test(&backing->refs);
+			memcg_charge = (last && backing->accounted) ?
+				       backing->charge : 0;
+			done_charge = io_opaque_backing_done_locked(store, backing, last,
+								    &wake, &handoff,
+								    &recycle);
 			spin_unlock(&store->transient_lock);
-		} else {
-			/* A serializer still owns an extent; our metadata pin covers
-			 * physical return until done joins its accounting.
-			 */
-			last = refcount_dec_and_test(&backing->refs);
+			if (memcg_charge)
+				io_opaque_memcg_uncharge(store, memcg_charge);
+			if (wake) {
+				wake_up_all(&wake->wait);
+				io_opaque_handoff_put(store, wake);
+			}
+			charge += done_charge;
+			if (recycle) {
+				io_opaque_handoff_put(store, handoff);
+				charge += io_opaque_backing_recycle(store, backing);
+			}
+			return charge;
 		}
+		/*
+		 * Our prepared metadata pin protects the root until done() joins
+		 * serialized accounting; dropping backing->refs needs no lock.
+		 */
+		last = refcount_dec_and_test(&backing->refs);
 	}
 	if (last) {
 		if (backing->accounted)
@@ -1296,11 +1297,13 @@ static u64 io_opaque_extent_release(struct io_opaque_store *store, struct io_opa
 }
 
 static void io_opaque_extent_free(struct io_opaque_store *store,
-					    struct io_opaque_extent *extent)
+				  struct io_opaque_extent *extent)
 {
 	u64 charge;
+
 	io_opaque_release_prepare(store, extent->backing);
 	charge = io_opaque_extent_release(store, extent);
+	percpu_counter_dec(&store->extents);
 
 	if (charge)
 		io_opaque_uncharge(store, charge);
@@ -1323,14 +1326,18 @@ static void io_opaque_extents_free_more(struct io_opaque_store *store,
 	struct io_opaque_extent *extent, *next;
 	bool any = extra != 0;
 	u64 charge = extra;
+	u32 freed = 0;
 
 	if (!prepared)
 		list_for_each_entry(extent, list, list)
 			io_opaque_release_prepare(store, extent->backing);
 	list_for_each_entry_safe(extent, next, list, list) {
 		charge += io_opaque_extent_release(store, extent);
+		freed++;
 		any = true;
 	}
+	if (freed)
+		percpu_counter_sub(&store->extents, freed);
 	if (charge)
 		io_opaque_uncharge_quiet(store, charge);
 	if (any)
@@ -1455,7 +1462,7 @@ void io_opaque_release_prepare(struct io_opaque_store *store, struct io_opaque_b
 {
 	s64 state = atomic64_read(&backing->release_state);
 
-	if (io_opaque_release_private(store, backing)) {
+	if (io_opaque_release_fast(store, backing)) {
 		while (!(state & IO_OPAQUE_RELEASE_SERIALIZED)) {
 			if (atomic64_try_cmpxchg(&backing->release_state, &state, state + 1))
 				return;
@@ -1721,7 +1728,7 @@ static bool io_opaque_recover_owned(struct io_opaque_store *store,
 				    struct io_opaque_data *data, u64 *charge)
 {
 	struct io_opaque_chunk *pool = store->chunk_pool;
-	u32 i;
+	u32 i, freed = 0;
 
 	for (i = 0; i < store->nr_chunk_pool; i++) {
 		struct io_opaque_extent *extent = &pool[i].extent;
@@ -1731,7 +1738,10 @@ static bool io_opaque_recover_owned(struct io_opaque_store *store,
 		/* The list neighbours may be foreign, stale, or a cycle. */
 		INIT_LIST_HEAD(&extent->list);
 		*charge += io_opaque_extent_release(store, extent);
+		freed++;
 	}
+	if (freed)
+		percpu_counter_sub(&store->extents, freed);
 	return !data->owned;
 }
 
@@ -1850,17 +1860,27 @@ static u64 io_opaque_data_destroy_prepared(struct io_opaque_store *store,
 		/* The vector was charged to the store with the object, and goes back with it. */
 		if (data->extent_indexed) {
 			struct io_opaque_extent *extent = io_opaque_data_first(data);
+			u32 freed = 0;
+
 			while (extent) {
 				struct io_opaque_extent *next = io_opaque_data_next(data, extent);
 
 				charge += io_opaque_extent_release(store, extent);
+				freed++;
 				extent = next;
 			}
+			if (freed)
+				percpu_counter_sub(&store->extents, freed);
 		} else {
 			struct io_opaque_extent *extent, *next;
+			u32 freed = 0;
 
-			list_for_each_entry_safe(extent, next, &data->extents, list)
+			list_for_each_entry_safe(extent, next, &data->extents, list) {
 				charge += io_opaque_extent_release(store, extent);
+				freed++;
+			}
+			if (freed)
+				percpu_counter_sub(&store->extents, freed);
 		}
 		/* No unpinned table reader can retain the descriptor. */
 recycle_version:
@@ -1986,13 +2006,15 @@ static int io_opaque_handoff_tags(struct io_opaque_req *op, bool remove)
 				old = NULL;
 				conflict = true;
 			} else {
-				/* Adopt all fast pins before installing the owner tag.
+				/* Adopt all fast pins atomically before installing the owner tag.
 				 * Serialization stays sticky even after the tag is inactive.
 				 */
-				atomic64_or(IO_OPAQUE_RELEASE_SERIALIZED, &backing->release_state);
+				s64 prev = atomic64_fetch_or(IO_OPAQUE_RELEASE_SERIALIZED,
+							     &backing->release_state);
+
 				refcount_inc(&handoff->refs);
 				backing->handoff = handoff;
-				handoff->pending += io_opaque_release_pins(backing);
+				handoff->pending += prev & IO_OPAQUE_RELEASE_PINS;
 			}
 		}
 		spin_unlock(&store->transient_lock);
@@ -2161,22 +2183,37 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 
 	if (store->chunk_pool) {
 		if (data->extent_indexed) {
-			u64 charge = 0;
+			u64 charge = 0, length = 0;
+			u32 index = data->first, last = IO_OPAQUE_CHAIN_END, i;
 
-			if (io_opaque_chain_validate(data))
+			if (!data->chain_store || !data->chain_store->chunk_pool ||
+			    data->nr != data->owned ||
+			    data->nr > data->chain_store->nr_chunk_pool)
 				return -EIO;
-			for (extent = io_opaque_data_first(data); extent;
-			     extent = io_opaque_data_next(data, extent)) {
-				enum io_opaque_ref kind = io_opaque_backing_kind(extent->backing);
+			for (i = 0; i < data->nr; i++) {
+				enum io_opaque_ref kind;
 
+				extent = io_opaque_chain_at(data, index);
+				if (!extent || READ_ONCE(extent->owner) != data ||
+				    !io_opaque_backing_in_pool(data->chain_store,
+							       extent->backing) ||
+				    !extent->length || extent->start != length ||
+				    check_add_overflow(length, (u64)extent->length, &length))
+					return -EIO;
 				if (extent->backing != previous &&
 				    check_add_overflow(charge, extent->backing->charge, &charge))
 					return -EIO;
 				previous = extent->backing;
+				kind = io_opaque_backing_kind(extent->backing);
 				mapped &= extent->backing->area;
 				maio_pooled &= kind == IO_OPAQUE_REF_MAIO;
 				pp_pooled &= kind == IO_OPAQUE_REF_PP;
+				last = index;
+				index = extent->next;
 			}
+			if (index != IO_OPAQUE_CHAIN_END || last != data->last ||
+			    length != data->length)
+				return -EIO;
 			data->charge = charge;
 			data->mapped = data->nr && mapped;
 			data->maio_pooled = data->nr && maio_pooled;
@@ -2944,7 +2981,7 @@ static void io_opaque_stream_extents_free(struct io_opaque_stream *stream)
 	struct io_opaque_chunk *pool = store->chunk_pool;
 	u64 charge = 0;
 	bool any = false;
-	u32 i;
+	u32 i, freed = 0;
 
 	if (!pool) {
 		io_opaque_extents_free(store, &stream->extents);
@@ -2968,6 +3005,7 @@ static void io_opaque_stream_extents_free(struct io_opaque_stream *stream)
 			WRITE_ONCE(extent->stream_owner, NULL);
 			stream->owned--;
 			charge += io_opaque_extent_release(store, extent);
+			freed++;
 		}
 		goto out;
 	}
@@ -2986,8 +3024,11 @@ static void io_opaque_stream_extents_free(struct io_opaque_stream *stream)
 		stream->owned--;
 		INIT_LIST_HEAD(&extent->list);
 		charge += io_opaque_extent_release(store, extent);
+		freed++;
 	}
 out:
+	if (freed)
+		percpu_counter_sub(&store->extents, freed);
 	WARN_ON_ONCE(stream->owned);
 	stream->first = stream->last = IO_OPAQUE_CHAIN_END;
 	if (charge)
@@ -3199,7 +3240,11 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 	 * be made so that normal store destruction unwinds a partial setup.
 	 */
 	old = set_active_memcg(store->memcg);
-	ret = io_opaque_retention_reserve(store);
+	ret = percpu_counter_init(&store->extents, 0,
+				  IO_OPAQUE_SETUP_GFP_AT(IO_OPAQUE_SETUP_PERCPU,
+							 IO_OPAQUE_SETUP_GFP));
+	if (!ret)
+		ret = io_opaque_retention_reserve(store);
 	if (!ret)
 		ret = io_opaque_inventory_init(store, inventory_count);
 	if (!ret && dense_count)
@@ -3417,7 +3462,10 @@ void io_opaque_free(struct io_opaque_store *store)
 	}
 	io_opaque_stop(store);
 	WARN_ON_ONCE(atomic64_read(&store->bytes));
-	WARN_ON_ONCE(atomic_long_read(&store->extents));
+	if (percpu_counter_initialized(&store->extents)) {
+		WARN_ON_ONCE(percpu_counter_sum(&store->extents));
+		percpu_counter_destroy(&store->extents);
+	}
 	WARN_ON_ONCE(store->cache.nr_idle || store->cache.nr_cooling);
 	io_opaque_txs_free(store);
 	io_opaque_ubuf_pool_close(store->ubuf_pool);
@@ -3600,7 +3648,7 @@ io_opaque_split_checked(struct io_opaque_store *store, struct io_opaque_extent *
 		return ERR_PTR(-ENOMEM);
 	if (!store->chunk_pool)
 		io_opaque_charge_force(store, io_opaque_extent_bytes);
-	atomic_long_inc(&store->extents);
+	percpu_counter_inc(&store->extents);
 	memcpy(right, extent, offsetof(struct io_opaque_extent, owner));
 	io_opaque_extent_owner(right, READ_ONCE(extent->owner));
 	right->embedded = false;
@@ -3714,7 +3762,7 @@ static int io_opaque_snapshot_owned(struct io_opaque_req *op,
 			return -ENOMEM;
 		}
 		left--;
-		atomic_long_inc(&op->store->extents);
+		percpu_counter_inc(&op->store->extents);
 		memcpy(copy, extent, offsetof(struct io_opaque_extent, owner));
 		copy->embedded = false;
 		copy->pooled = !!op->store->chunk_pool;
@@ -5251,7 +5299,7 @@ static int io_opaque_append(struct io_opaque_stream *stream, struct page *page,
 		extent->length = length;
 		extent->embedded = true;
 		extent->secondary = true;
-		atomic_long_inc(&stream->store->extents);
+		percpu_counter_inc(&stream->store->extents);
 		io_opaque_backing_get(extent->backing);
 		new_chunk = true;
 	} else {

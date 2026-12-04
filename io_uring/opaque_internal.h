@@ -10,6 +10,7 @@
 #include <linux/net.h>
 #include <linux/overflow.h>
 #include <linux/percpu.h>
+#include <linux/percpu_counter.h>
 #include <linux/rcupdate.h>
 #include <linux/sizes.h>
 #include <linux/skbuff.h>
@@ -899,19 +900,23 @@ struct io_opaque_store {
 	/* Framing held in the reply reserve, outside bytes. */
 	atomic64_t reserve_framing;
 	/*
+	 * Separate transient_lock/transient_seq/transient from bytes and extents so
+	 * framing/handoff/serialized-release serialization never false-shares with
+	 * hot byte-budget atomics or extent accounting.
+	 */
+	spinlock_t transient_lock ____cacheline_aligned_in_smp;
+	seqcount_spinlock_t transient_seq;
+	/*
 	 * Charged in bytes but not payload held: unpublished compaction copies
 	 * and framing in ordinary capacity. Watermarks subtract it. Changes
 	 * that move bytes and transient together are one seqcount write.
 	 */
 	atomic64_t transient;
-	/* Serializes transient_seq writers. */
-	spinlock_t transient_lock;
-	seqcount_spinlock_t transient_seq;
 	/*
 	 * Extent records alive: a count, for STAT and the leak check when the store is freed. Not
 	 * a limit. The records are bounded as the pages are, by being charged to bytes.
 	 */
-	atomic_long_t extents;
+	struct percpu_counter extents ____cacheline_aligned_in_smp;
 	/* Completed ubufs of managed sends, for the next skbs; none if there was no memory. */
 	struct io_opaque_ubuf_pool *ubuf_pool;
 	/* Budget waiters and remote wakeup/cancellation arbitration. */
@@ -1084,7 +1089,9 @@ static inline unsigned long io_opaque_cache_pages(struct io_opaque_store *store)
 /* The count of extent records as IORING_OPAQUE_STAT reports it: the field is 32 bits. */
 static inline u32 io_opaque_stat_extents(struct io_opaque_store *store)
 {
-	return min_t(unsigned long, atomic_long_read(&store->extents), U32_MAX);
+	if (!percpu_counter_initialized(&store->extents))
+		return 0;
+	return min_t(u64, percpu_counter_sum_positive(&store->extents), U32_MAX);
 }
 
 bool io_opaque_charge(struct io_opaque_store *store, u64 bytes, bool rx);
