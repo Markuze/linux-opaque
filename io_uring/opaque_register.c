@@ -356,6 +356,7 @@ int io_register_opaque(struct io_ring_ctx *ctx, void __user *arg)
 	if (!ret)
 		return 0;
 	xa_erase(&ctx->opaque_stores, id);
+	io_opaque_req_pool_drop_cache(ctx);
 	io_opaque_registration_put(xa_erase(&ctx->opaque_registrations, id));
 put_store:
 	io_opaque_unregister_user(store);
@@ -372,6 +373,7 @@ void io_terminate_opaque(struct io_ring_ctx *ctx)
 	if (ctx->opaque_stores_dying)
 		return;
 	ctx->opaque_stores_dying = true;
+	io_opaque_req_pool_drop_cache(ctx);
 	xa_for_each(&ctx->opaque_registrations, index, registration)
 		registration->closing = true;
 	xa_for_each(&ctx->opaque_stores, index, store)

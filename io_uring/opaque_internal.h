@@ -315,6 +315,15 @@ extern u32 io_opaque_block_bytes;
 extern u32 io_opaque_alone_bytes;
 extern u32 io_opaque_extent_bytes;
 
+#define IO_OPAQUE_TX_SHARDS	8
+
+struct io_opaque_data;
+
+struct io_opaque_tx_shard {
+	struct ubuf_info uarg;
+	struct io_opaque_data *data;
+} ____cacheline_aligned_in_smp;
+
 struct io_opaque_data {
 	struct io_opaque_return return_node;
 	refcount_t refs;
@@ -367,6 +376,25 @@ struct io_opaque_data {
 	struct list_head gc_link;
 	/* Exact owned-record count, including private partial builders. */
 	u32 owned;
+	/* Pre-coalesced TX fragments built once at publish (<= 4 multipage frags). */
+	u8 tx_nr_frags;
+	/* Expanded order-0 pages across tx_frags (for safe downgrade cap <= MAX_SKB_FRAGS). */
+	u8 tx_order0_pages;
+	bool tx_defer_damaged;
+	struct bio_vec tx_frags[4];
+	/*
+	 * Reusable embedded ubuf_info for !SEND_LAST zero-copy TX. Single-socket
+	 * sends use tx_inline_uarg with zero extra memory; multi-socket reuse
+	 * lazily allocates IO_OPAQUE_TX_SHARDS cache-line-padded shards indexed
+	 * by socket hash to eliminate cross-IRQ atomic refcount ping-pong.
+	 */
+	struct sock *tx_last_sk;
+	struct io_opaque_tx_shard *tx_shards;
+	atomic_t tx_pending_uargs;
+	struct io_opaque_tx_shard tx_inline_uarg;
+	struct llist_node tx_defer_node;
+	struct io_opaque_store *tx_defer_store;
+	struct io_opaque_ubuf_pool *tx_defer_pool;
 };
 
 /* Owners change only while a builder is private or at its final put. */
@@ -464,6 +492,7 @@ struct io_opaque_tx {
 	struct list_head idle;
 	/* Requests between lookup and enqueue; the queue stays while any. */
 	unsigned int admitting;
+	bool active;
 	bool failed;
 };
 
@@ -764,6 +793,7 @@ struct io_opaque_ubuf_pool {
 	struct irq_work maio_defer_work;
 	struct tasklet_struct maio_defer_tasklet;
 	struct llist_head data_deferred;
+	struct llist_head tx_data_deferred;
 	struct work_struct data_defer_work;
 	struct llist_head done ____cacheline_aligned_in_smp;
 	atomic_t nr;
@@ -807,6 +837,11 @@ struct io_opaque_msg_ubuf {
 			struct sock *sk;
 			u32 pos;
 		};
+		struct {
+			struct ubuf_info *data_uarg;
+			struct io_opaque_data *data;
+			u32 data_pos;
+		};
 	};
 	bool exhausted;
 	bool alloc_fail;
@@ -815,6 +850,7 @@ struct io_opaque_msg_ubuf {
 	bool stream;
 	bool pin_data;
 	bool can_steal;
+	bool direct_data;
 };
 
 /* Evaluation tunables; module parameters, not ABI. */
@@ -988,6 +1024,10 @@ struct io_opaque_store {
 	struct magazine_user tx_user;
 	struct io_opaque_tx *tx_pool;
 	u32 nr_tx_pool;
+	/* Count of sockets with active TX queues (parked/in-progress multi-step sends). */
+	atomic_t tx_active;
+	/* Count of active background slot writers (compaction work). */
+	atomic_t bg_writers;
 	/* Published stores never grow either slot table. */
 	bool fixed_tables;
 	/* Immutable GC hints, computed at setup; keep measured send fields unmoved. */
@@ -1069,6 +1109,23 @@ static __always_inline struct io_opaque_slot *io_opaque_lookup_inline(struct io_
 	if (!slot || slot->generation != handle >> IO_OPAQUE_INDEX_BITS)
 		return NULL;
 	return slot;
+}
+
+/*
+ * Single-ring inline lookup when ctx->uring_lock serializes all table
+ * mutations (store->users == 1 and no background compaction running).
+ */
+static __always_inline struct io_opaque_data *
+io_opaque_lookup_data_unlocked(struct io_opaque_store *store, u64 handle)
+{
+	struct io_opaque_slot *slot;
+
+	if (unlikely(!handle))
+		return NULL;
+	slot = io_opaque_slot_at(store, io_opaque_index(handle));
+	if (unlikely(!slot || READ_ONCE(slot->generation) != handle >> IO_OPAQUE_INDEX_BITS))
+		return NULL;
+	return READ_ONCE(slot->data);
 }
 
 /*

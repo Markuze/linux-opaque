@@ -54,7 +54,7 @@ module_param_named(compact_copy_per_page, io_opaque_copy_per_page, bool, 0644);
 MODULE_PARM_DESC(compact_copy_per_page,
 		 "Use the original page-split compaction copy instead of one copy per source run");
 
-unsigned int io_opaque_send_copy_max;
+unsigned int io_opaque_send_copy_max = 256;
 module_param_named(send_copy_max, io_opaque_send_copy_max, uint, 0644);
 MODULE_PARM_DESC(send_copy_max,
 		 "Largest send body TCP copies instead of splicing page references (0 = always splice)");
@@ -724,6 +724,13 @@ struct page *io_opaque_dest_page(struct io_opaque_store *store, u64 pages_left,
 {
 	struct io_opaque_unit_cache *cache = &store->cache;
 	struct page *page;
+	if (store->dense_inventory &&
+	    pages_left >= (1ULL << store->dense_inventory->order)) {
+		*order = store->dense_inventory->order;
+		page = io_opaque_inventory_take_order(store, *order);
+		if (page)
+			return page;
+	}
 	if (store->inventory) {
 		*order = 0;
 		return io_opaque_inventory_take(store);
@@ -954,6 +961,8 @@ void io_opaque_compact_work(struct work_struct *work)
 	unsigned long now;
 	unsigned int i;
 
+	atomic_inc(&store->bg_writers);
+	smp_mb__after_atomic();
 	/* Once shutdown is observed, drain every accepted request in this run. */
 	for (i = 0; i < 8 || READ_ONCE(store->dead); i++) {
 		struct io_opaque_req *op;
@@ -972,16 +981,20 @@ void io_opaque_compact_work(struct work_struct *work)
 	}
 	io_opaque_auto_compact(store);
 	/* Keep automatic scans paced even when manual requests wake us early. */
-	guard(spinlock)(&store->tables);
-	now = jiffies;
-	if (!store->dead && (store->policy.flags & IORING_OPAQUE_POLICY_F_AUTO_COMPACT) &&
-	    !list_empty(&store->candidates))
-		delay = time_before(now, store->auto_at) ? store->auto_at - now : 0;
-	guard(spinlock)(&store->wait_lock);
-	if (!list_empty(&store->copies))
-		delay = 0;
-	if (delay != MAX_JIFFY_OFFSET)
-		queue_delayed_work(system_dfl_wq, &store->compact_work, delay);
+	scoped_guard(spinlock, &store->tables) {
+		now = jiffies;
+		if (!store->dead && (store->policy.flags & IORING_OPAQUE_POLICY_F_AUTO_COMPACT) &&
+		    !list_empty(&store->candidates))
+			delay = time_before(now, store->auto_at) ? store->auto_at - now : 0;
+		scoped_guard(spinlock, &store->wait_lock) {
+			if (!list_empty(&store->copies))
+				delay = 0;
+			if (delay != MAX_JIFFY_OFFSET)
+				queue_delayed_work(system_dfl_wq, &store->compact_work, delay);
+		}
+	}
+	smp_mb__before_atomic();
+	atomic_dec(&store->bg_writers);
 }
 
 int io_opaque_compact_start(struct io_opaque_req *op)

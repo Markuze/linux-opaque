@@ -202,6 +202,8 @@ struct io_zcrx_kmem {
 	u32			limbo_count;
 	/* Dequeues, including rotations: shared progress for bounded passes. */
 	u64			limbo_scanned;
+	/* Next chunk index scanned by io_zcrx_maio_alloc_run(). ->alloc_lock */
+	u32			run_cursor;
 	/*
 	 * The instance has no user left, see io_zcrx_kmem_close(). A slot that
 	 * comes back releases its page. ->alloc_lock
@@ -470,6 +472,8 @@ static inline void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq,
 void io_zcrx_maio_page_put_batch(struct io_zcrx_ifq *ifq, struct page **pages,
 				 u32 nr);
 struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq, u64 *area_off);
+struct page *io_zcrx_maio_alloc_run(struct io_zcrx_ifq *ifq, u32 want_pages,
+				    u32 *got_pages, u64 *area_off);
 static inline bool io_zcrx_maio_page_owned(struct io_zcrx_ifq *ifq,
 					   struct page *page)
 {
@@ -517,6 +521,16 @@ static inline void io_zcrx_maio_page_put_batch(struct io_zcrx_ifq *ifq,
 static inline struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq,
 						  u64 *area_off)
 {
+	return NULL;
+}
+
+static inline struct page *io_zcrx_maio_alloc_run(struct io_zcrx_ifq *ifq,
+						  u32 want_pages,
+						  u32 *got_pages,
+						  u64 *area_off)
+{
+	if (got_pages)
+		*got_pages = 0;
 	return NULL;
 }
 

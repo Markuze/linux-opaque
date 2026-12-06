@@ -2730,6 +2730,129 @@ struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq, u64 *area_off)
 }
 
 /**
+ * io_zcrx_maio_alloc_run() - take a physically contiguous run of free area pages
+ * @ifq:	a MAIO instance
+ * @want_pages:	desired number of contiguous order-0 pages
+ * @got_pages:	output: actual number of contiguous pages allocated
+ * @area_off:	output: area offset of the first page
+ *
+ * Scans MAIO's physically contiguous chunks for a run of @want_pages FREE slots
+ * (halving down to 1 on fragmentation) so large MAIO objects can be mapped and
+ * transmitted as single multipage extents. Each returned page is seeded with
+ * one page_pool ref and returned via io_zcrx_maio_page_put().
+ */
+struct page *io_zcrx_maio_alloc_run(struct io_zcrx_ifq *ifq, u32 want_pages,
+				    u32 *got_pages, u64 *area_off)
+{
+	struct io_zcrx_area *area = io_zcrx_maio_area(ifq);
+	struct io_zcrx_kmem *kmem = area->kmem;
+	u32 want = min_t(u32, want_pages, 16U);
+	bool exhausted = false;
+	u32 first = 0, got = 0, i;
+	struct page *base;
+
+	if (want <= 1) {
+		base = io_zcrx_maio_copy_page(ifq, area_off);
+		*got_pages = base ? 1 : 0;
+		return base;
+	}
+
+	spin_lock_bh(&ifq->alloc_lock);
+	if (!kmem->closed && kmem->nr_chunks) {
+		u32 try_want = want;
+
+		while (try_want >= 2 && !got) {
+			u32 c_idx;
+
+			for (c_idx = 0; c_idx < kmem->nr_chunks && !got; c_idx++) {
+				u32 ci = (kmem->run_cursor + c_idx) % kmem->nr_chunks;
+				const struct io_zcrx_kchunk *chunk = &kmem->chunks[ci];
+				u32 run = 0, pos = 0;
+
+				if (chunk->nr_pages < try_want)
+					continue;
+				while (pos < chunk->nr_pages) {
+					u32 slot = chunk->first_slot + pos;
+
+					if (READ_ONCE(kmem->state[slot]) == IO_ZCRX_KSLOT_FREE) {
+						run++;
+						if (run == try_want) {
+							u32 start_slot = slot + 1 - try_want;
+							u32 claimed = 0;
+							bool ok = true;
+
+							/* Require PMD-aligned block so struct page + PFN stay linear. */
+							if ((page_to_pfn(area->mem.pages[start_slot]) >> 9) !=
+							    (page_to_pfn(area->mem.pages[slot]) >> 9)) {
+								run = 0;
+								pos++;
+								continue;
+							}
+							for (i = 0; i < try_want; i++) {
+								u32 s = start_slot + i;
+
+								if (cmpxchg(&kmem->state[s],
+									    IO_ZCRX_KSLOT_FREE,
+									    IO_ZCRX_KSLOT_OWNED) !=
+								    IO_ZCRX_KSLOT_FREE) {
+									ok = false;
+									break;
+								}
+								kmem->locked_claimed++;
+								if (!page_pool_page_is_quiet(area->mem.pages[s])) {
+									WRITE_ONCE(kmem->state[s],
+										   IO_ZCRX_KSLOT_LIMBO);
+									io_zcrx_limbo_push(area, s);
+									io_zcrx_maio_stat_add(ifq,
+											      offsetof(struct zcrx_stats, limbo_enter), 1);
+									ok = false;
+									break;
+								}
+								claimed++;
+							}
+							if (ok) {
+								first = start_slot;
+								got = try_want;
+								kmem->run_cursor = (ci + 1) % kmem->nr_chunks;
+								break;
+							}
+							for (i = 0; i < claimed; i++)
+								io_zcrx_slot_publish(area, start_slot + i);
+							run = 0;
+						}
+					} else {
+						run = 0;
+					}
+					pos++;
+				}
+			}
+			try_want >>= 1;
+		}
+		if (got)
+			io_zcrx_kmem_episode(ifq, got, &exhausted);
+	}
+	spin_unlock_bh(&ifq->alloc_lock);
+
+	if (got) {
+		base = area->mem.pages[first];
+		for (i = 0; i < got; i++) {
+			struct page *p = area->mem.pages[first + i];
+
+			WARN_ON_ONCE(p != base + i);
+			page_pool_fragment_netmem(page_to_netmem(p), 1);
+		}
+		*got_pages = got;
+		*area_off = zcrx_area_id_to_token(area->area_id) +
+			    ((u64)first << PAGE_SHIFT);
+		return base;
+	}
+
+	base = io_zcrx_maio_copy_page(ifq, area_off);
+	*got_pages = base ? 1 : 0;
+	return base;
+}
+
+/**
  * io_zcrx_maio_pool_area_page() - tell if a page pool owns a page of a MAIO area
  * @page: any page
  *

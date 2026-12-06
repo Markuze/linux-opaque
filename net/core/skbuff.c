@@ -1980,6 +1980,9 @@ void net_zcopy_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 	case UBUF_TYPE_IO_OPAQUE:
 		io_opaque_ubuf_complete(skb, uarg, zerocopy_success);
 		break;
+	case UBUF_TYPE_IO_OPAQUE_DATA:
+		io_opaque_data_uarg_complete(skb, uarg, zerocopy_success);
+		break;
 	case UBUF_TYPE_IO_OPAQUE_MSG:
 		/* A send's stack template must never become an skb's ubuf. */
 		WARN_ON_ONCE(1);
@@ -2061,10 +2064,58 @@ EXPORT_SYMBOL_GPL(skb_zerocopy_iter_stream);
 
 void __skb_zcopy_downgrade_managed(struct sk_buff *skb)
 {
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	bool need_expand = false;
 	int i;
 
-	skb_shinfo(skb)->flags &= ~SKBFL_MANAGED_FRAG_REFS;
-	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
+	for (i = 0; i < shinfo->nr_frags; i++) {
+		skb_frag_t *f = &shinfo->frags[i];
+
+		if (unlikely(!skb_frag_is_net_iov(f) &&
+			     (size_t)skb_frag_off(f) + skb_frag_size(f) >
+			     folio_size(page_folio(skb_frag_page(f))))) {
+			need_expand = true;
+			break;
+		}
+	}
+	if (unlikely(need_expand)) {
+		skb_frag_t expanded[MAX_SKB_FRAGS];
+		int nr = 0;
+
+		for (i = 0; i < shinfo->nr_frags; i++) {
+			skb_frag_t *f = &shinfo->frags[i];
+			struct page *page;
+			u32 off, left;
+
+			if (skb_frag_is_net_iov(f) ||
+			    (size_t)skb_frag_off(f) + skb_frag_size(f) <=
+			    folio_size(page_folio(skb_frag_page(f)))) {
+				if (WARN_ON_ONCE(nr >= MAX_SKB_FRAGS))
+					break;
+				expanded[nr++] = *f;
+				continue;
+			}
+			page = skb_frag_page(f) + (skb_frag_off(f) >> PAGE_SHIFT);
+			off = skb_frag_off(f) & (PAGE_SIZE - 1);
+			left = skb_frag_size(f);
+			while (left) {
+				u32 part = min_t(u32, left, PAGE_SIZE - off);
+
+				if (WARN_ON_ONCE(nr >= MAX_SKB_FRAGS))
+					break;
+				skb_frag_fill_page_desc(&expanded[nr], page, off, part);
+				nr++;
+				page++;
+				off = 0;
+				left -= part;
+			}
+		}
+		memcpy(shinfo->frags, expanded, nr * sizeof(expanded[0]));
+		shinfo->nr_frags = nr;
+	}
+
+	shinfo->flags &= ~SKBFL_MANAGED_FRAG_REFS;
+	for (i = 0; i < shinfo->nr_frags; i++)
 		skb_frag_ref(skb, i);
 }
 EXPORT_SYMBOL_GPL(__skb_zcopy_downgrade_managed);

@@ -560,6 +560,7 @@ enum ubuf_info_type {
 	UBUF_TYPE_XENVIF,
 	UBUF_TYPE_IO_OPAQUE,
 	UBUF_TYPE_IO_OPAQUE_MSG,
+	UBUF_TYPE_IO_OPAQUE_DATA,
 };
 
 typedef void (*ubuf_complete_fn)(struct sk_buff *skb, struct ubuf_info *uarg,

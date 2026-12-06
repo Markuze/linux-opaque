@@ -5,6 +5,7 @@
 #include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/folio_batch.h>
+#include <linux/hash.h>
 #include <linux/highmem.h>
 #include <linux/io_uring/net.h>
 #include <linux/jump_label.h>
@@ -152,7 +153,53 @@ struct io_opaque_req_pool {
 	unsigned int nr_vectors;
 	unsigned int vectors_avail;
 	unsigned int vectors_used;
+	struct io_opaque_registration *last_reg;
+	u32 last_reg_id;
 };
+
+struct io_opaque_send_inline {
+	struct file *file;
+	u64 handle;
+	u64 offset;
+	u32 store_id;
+	u32 length;
+	u32 msg_flags;
+};
+
+void io_opaque_req_pool_drop_cache(struct io_ring_ctx *ctx)
+{
+	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	if (pool)
+		pool->last_reg = NULL;
+}
+
+static inline struct io_opaque_registration *
+io_opaque_reg_peek(struct io_ring_ctx *ctx, u32 id)
+{
+	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
+	struct io_opaque_registration *reg;
+
+	lockdep_assert_held(&ctx->uring_lock);
+	if (unlikely(ctx->opaque_stores_dying))
+		return NULL;
+	if (likely(pool && pool->last_reg && pool->last_reg_id == id)) {
+		reg = pool->last_reg;
+		if (likely(!reg->closing))
+			return reg;
+		pool->last_reg = NULL;
+		return NULL;
+	}
+	reg = xa_load(&ctx->opaque_registrations, id);
+	if (!reg || reg->closing)
+		return NULL;
+	if (pool) {
+		pool->last_reg_id = id;
+		pool->last_reg = reg;
+	}
+	return reg;
+}
 
 /* Registered vectors hold entries and pins; their bvec cursor is request-local. */
 #define IO_OPAQUE_VEC_SLOT_SIZE ALIGN(sizeof(struct io_opaque_vec) + \
@@ -1754,6 +1801,8 @@ struct io_opaque_data *io_opaque_data_new_owned(struct io_opaque_store *store,
 	memset(data, 0, sizeof(*data));
 	data->pooled = true;
 	refcount_set(&data->refs, 1);
+	refcount_set(&data->tx_inline_uarg.uarg.refcnt, 1);
+	data->tx_inline_uarg.data = data;
 	INIT_LIST_HEAD(&data->extents);
 	return data;
 }
@@ -1969,6 +2018,11 @@ static u64 io_opaque_data_destroy_prepared(struct io_opaque_store *store,
 {
 	u64 charge = data->vec_bytes;
 
+	if (unlikely(data->tx_shards)) {
+		kfree(data->tx_shards);
+		data->tx_shards = NULL;
+	}
+
 	{
 		/* Never revisit a recycled slot after following a damaged cycle. */
 		if (damaged) {
@@ -2068,6 +2122,48 @@ retry:
 		goto retry;
 	}
 	smp_acquire__after_ctrl_dep();
+	/*
+	 * Drop the embedded tx_inline_uarg (and any lazy tx_shards) base
+	 * references. If any in-flight TX skb still holds a uarg ref, defer
+	 * version destruction until the last skb completes.
+	 */
+	if (unlikely(data->tx_shards ||
+		     !refcount_dec_if_one(&data->tx_inline_uarg.uarg.refcnt))) {
+		struct io_opaque_ubuf_pool *pool = READ_ONCE(store->ubuf_pool);
+		struct io_opaque_tx_shard *shards = data->tx_shards;
+
+		io_opaque_data_prepare(store, data, true, damaged);
+		if (WARN_ON_ONCE(!pool))
+			return 0;
+		refcount_inc(&store->refs);
+		refcount_inc(&pool->refs);
+		data->tx_defer_store = store;
+		data->tx_defer_pool = pool;
+		data->tx_defer_damaged = damaged;
+		if (!shards) {
+			atomic_set(&data->tx_pending_uargs, 1);
+			if (!refcount_dec_and_test(&data->tx_inline_uarg.uarg.refcnt))
+				return 0;
+		} else {
+			u32 i;
+
+			/* 1 inline + IO_OPAQUE_TX_SHARDS + 1 local guard */
+			atomic_set(&data->tx_pending_uargs,
+				   2 + IO_OPAQUE_TX_SHARDS);
+			if (refcount_dec_and_test(&data->tx_inline_uarg.uarg.refcnt))
+				atomic_dec(&data->tx_pending_uargs);
+			for (i = 0; i < IO_OPAQUE_TX_SHARDS; i++) {
+				if (refcount_dec_and_test(&shards[i].uarg.refcnt))
+					atomic_dec(&data->tx_pending_uargs);
+			}
+			if (!atomic_dec_and_test(&data->tx_pending_uargs))
+				return 0;
+		}
+		/* All in-flight skbs completed during handoff; finish synchronously. */
+		refcount_dec(&pool->refs);
+		refcount_dec(&store->refs);
+		io_opaque_data_prepare(store, data, false, damaged);
+	}
 	/* Enqueue before undoing the announcement would let the worker recycle
 	 * metadata under this caller. Undo first; rejected enrollment prepares anew. */
 	if (store->maio && data->pooled && data->mapped && READ_ONCE(data->sent)) {
@@ -2293,6 +2389,75 @@ static enum io_opaque_ref io_opaque_backing_kind(const struct io_opaque_backing 
 	return backing->ref == IO_OPAQUE_REF_PENDING ? backing->want : backing->ref;
 }
 
+/*
+ * Build the pre-coalesced TX fragment table and initialize the embedded
+ * reusable tx_uarg once at version publish. Physically contiguous order-0 pages
+ * within the same 2 MiB PMD block (e.g. MAIO contiguous runs) are coalesced into
+ * a single multipage bio_vec while keeping total expanded order-0 pages <=
+ * MAX_SKB_FRAGS so __skb_zcopy_downgrade_managed() can always expand in place.
+ */
+static void io_opaque_data_build_tx_cache(struct io_opaque_store *store,
+					  struct io_opaque_data *data)
+{
+	struct io_opaque_extent *extent;
+	u32 nr = 0, order0_pages = 0;
+
+	data->tx_inline_uarg.uarg.type = UBUF_TYPE_IO_OPAQUE_DATA;
+	data->tx_inline_uarg.uarg.flags = SKBFL_ZEROCOPY_ENABLE | SKBFL_DONT_ORPHAN |
+					  SKBFL_DONT_ORPHAN_RX |
+					  READ_ONCE(store->send_ubuf_flags);
+	data->tx_inline_uarg.data = data;
+	data->tx_nr_frags = 0;
+	data->tx_order0_pages = 0;
+
+	if (!data->extent_indexed || !data->nr)
+		return;
+
+	for (extent = io_opaque_data_first(data); extent;
+	     extent = io_opaque_data_next(data, extent)) {
+		struct page *page = extent->backing->page;
+		u32 off = extent->offset;
+		u32 len = extent->length;
+		bool compound = PageCompound(page);
+		bool merged = false;
+
+		if (nr) {
+			struct bio_vec *prev = &data->tx_frags[nr - 1];
+			struct page *ppage = prev->bv_page;
+			u32 pend = prev->bv_offset + prev->bv_len;
+
+			if (ppage == page && pend == off) {
+				prev->bv_len += len;
+				merged = true;
+			} else if (!compound && !PageCompound(ppage) &&
+				   !off && !(pend & (PAGE_SIZE - 1)) &&
+				   order0_pages + 1 <= MAX_SKB_FRAGS) {
+				u32 ppages = pend >> PAGE_SHIFT;
+
+				if (page == ppage + ppages &&
+				    page_to_pfn(page) == page_to_pfn(ppage) + ppages &&
+				    (page_to_pfn(ppage) >> 9) == (page_to_pfn(page) >> 9)) {
+					prev->bv_len += len;
+					order0_pages++;
+					merged = true;
+				}
+			}
+		}
+		if (!merged) {
+			if (nr >= ARRAY_SIZE(data->tx_frags)) {
+				data->tx_nr_frags = 0;
+				data->tx_order0_pages = 0;
+				return;
+			}
+			bvec_set_page(&data->tx_frags[nr++], page, len, off);
+			if (!compound)
+				order0_pages++;
+		}
+	}
+	data->tx_nr_frags = nr;
+	data->tx_order0_pages = order0_pages;
+}
+
 int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data, bool force,
 		     u64 *reserved)
 {
@@ -2339,6 +2504,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 			data->maio_pooled = data->nr && maio_pooled;
 			data->pp_pooled = data->nr && pp_pooled;
 			data->chain_validated = true;
+			io_opaque_data_build_tx_cache(store, data);
 			return 0;
 		}
 		struct io_opaque_extent *next, *prev = NULL;
@@ -2402,6 +2568,7 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 		data->mapped = nr && mapped;
 		data->maio_pooled = nr && maio_pooled;
 		data->pp_pooled = nr && pp_pooled;
+		io_opaque_data_build_tx_cache(store, data);
 		return 0;
 	}
 	data->charge = 0;
@@ -3561,6 +3728,7 @@ static void io_opaque_txs_free(struct io_opaque_store *store)
 		INIT_LIST_HEAD(&store->txs_idle);
 		store->nr_txs_idle = 0;
 	}
+	WARN_ON_ONCE(atomic_read(&store->tx_active));
 	if (!store->tx_pool)
 		return;
 	WARN_ON_ONCE(magazine_local_available(&store->tx_user) +
@@ -6988,14 +7156,93 @@ static int io_opaque_create_build(struct io_opaque_req *op)
 	int ret = 0;
 
 	io_opaque_builder_index_init(store, op->data);
+	if (store->maio) {
+		while (done < op->length) {
+			u64 pages_left = DIV_ROUND_UP_ULL(op->length - done, PAGE_SIZE);
+			u32 want = min_t(u64, pages_left, 16);
+			u32 got = 0, k;
+			u64 area_off = 0;
+			struct page *base;
+
+			base = io_zcrx_maio_alloc_run(store->maio, want, &got, &area_off);
+			if (!base || !got) {
+				ret = -ENOMEM;
+				goto out;
+			}
+			for (k = 0; k < got && done < op->length; k++) {
+				struct page *page = base + k;
+				struct io_opaque_extent *extent;
+				u32 bytes = min_t(u64, op->length - done, PAGE_SIZE);
+				unsigned long left;
+				void *mapped;
+
+				extent = io_opaque_extent_new_owned(store, op->registration,
+								    page, 0, bytes, done,
+								    IO_OPAQUE_EXT_RESERVED);
+				if (IS_ERR(extent)) {
+					u32 r;
+
+					for (r = k; r < got; r++)
+						io_zcrx_maio_page_put(store->maio, base + r);
+					ret = PTR_ERR(extent);
+					goto out;
+				}
+				op->create_reserved -= PAGE_SIZE;
+				extent->backing->area = true;
+				extent->backing->copied = true;
+				extent->backing->ref = IO_OPAQUE_REF_MAIO;
+				extent->backing->units = 1;
+				extent->backing->block_private = true;
+				if (op->data->extent_indexed)
+					io_opaque_builder_index_append(store, op->data, extent);
+				else {
+					io_opaque_extent_owner(extent, op->data);
+					list_add_tail(&extent->list, &op->data->extents);
+				}
+				mapped = kmap_local_page(page);
+				left = copy_from_user(mapped, op->addr + done, bytes);
+				kunmap_local(mapped);
+				atomic64_add(bytes - left, &store->copied);
+				if (left) {
+					u32 r;
+
+					for (r = k + 1; r < got; r++)
+						io_zcrx_maio_page_put(store->maio, base + r);
+					ret = -EFAULT;
+					goto out;
+				}
+				done += bytes;
+				op->data->length = done;
+			}
+			cond_resched();
+		}
+		ret = io_opaque_vector(store, op->data, false, NULL);
+		if (!ret)
+			op->data->dense = true;
+		goto out;
+	}
 	while (done < op->length) {
 		u64 pages_left = DIV_ROUND_UP_ULL(op->length - done, PAGE_SIZE);
 		struct io_opaque_extent *extent;
 		unsigned int order;
-		struct page *page;
+		struct page *page = NULL;
+		bool owned_folio = false;
 		u32 chunk, written = 0;
 
-		page = io_opaque_dest_page(store, pages_left, &order);
+		if (pages_left >= 2 &&
+		    (!store->dense_inventory ||
+		     pages_left < (1ULL << store->dense_inventory->order))) {
+			order = min_t(unsigned int, IO_OPAQUE_MAX_ORDER, ilog2(pages_left));
+			page = io_opaque_owned_page(&order);
+			if (page && order > 0) {
+				owned_folio = true;
+			} else if (page) {
+				put_page(page);
+				page = NULL;
+			}
+		}
+		if (!page)
+			page = io_opaque_dest_page(store, pages_left, &order);
 		if (!page) {
 			ret = -ENOMEM;
 			goto out;
@@ -7004,13 +7251,17 @@ static int io_opaque_create_build(struct io_opaque_req *op)
 		extent = io_opaque_extent_new_owned(store, op->registration, page, 0, chunk, done,
 					      IO_OPAQUE_EXT_RESERVED);
 		if (IS_ERR(extent)) {
-			io_opaque_unit_put(store, page);
+			if (owned_folio)
+				put_page(page);
+			else
+				io_opaque_unit_put(store, page);
 			ret = PTR_ERR(extent);
 			goto out;
 		}
 		op->create_reserved -= page_size(page);
 		extent->backing->copied = true;
-		extent->backing->ref = IO_OPAQUE_REF_UNIT;
+		extent->backing->ref = owned_folio ? IO_OPAQUE_REF_PAGE : IO_OPAQUE_REF_UNIT;
+		extent->backing->units = 1;
 		extent->backing->block_private = true;
 		if (op->data->extent_indexed)
 			io_opaque_builder_index_append(store, op->data, extent);
@@ -7603,7 +7854,7 @@ free_req:
  */
 void io_opaque_send_cleanup(struct io_kiocb *req)
 {
-	struct io_opaque_req *op = req->async_data;
+	struct io_opaque_req *op = req_has_async_data(req) ? req->async_data : NULL;
 	struct io_opaque_store *store;
 
 	if (!op)
@@ -7638,7 +7889,10 @@ void io_opaque_send_cleanup(struct io_kiocb *req)
 
 void io_opaque_fail(struct io_kiocb *req)
 {
-	struct io_opaque_req *op = req->async_data;
+	struct io_opaque_req *op = req_has_async_data(req) ? req->async_data : NULL;
+
+	if (!op)
+		return;
 
 	if (op && op->store->rx && req->opcode != IORING_OP_OPAQUE_OBJ_SEND) {
 		io_opaque_rx_poll_finish(req, req->cqe.res);
@@ -8721,30 +8975,62 @@ static int io_opaque_send_vec_prep(struct io_opaque_req *op)
 int io_opaque_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 {
 	u32 id = READ_ONCE(sqe->opaque_store_id);
-	struct io_opaque_store *store = io_opaque_get_store(req, id);
+	struct io_opaque_registration *reg = io_opaque_reg_peek(req->ctx, id);
+	struct io_opaque_store *store = reg ? reg->store : io_opaque_get_store(req, id);
 	struct io_opaque_req *op;
 	u16 send_flags = READ_ONCE(sqe->ioprio);
 	u32 msg_flags = READ_ONCE(sqe->msg_flags);
 	u64 end;
 	int ret;
 
-	if (!store)
+	if (unlikely(!store))
 		return -ENXIO;
-	if (store->rx)
+	if (unlikely(store->rx))
 		return io_opaque_rx_send_prep(req, sqe, store);
-	if ((send_flags & ~(IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR |
-			    IORING_OPAQUE_SEND_DATAGRAM)) ||
-	    ((send_flags & IORING_OPAQUE_SEND_LAST) && (req->flags & REQ_F_CQE_SKIP)) ||
-	    READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
-	    (msg_flags & ~(MSG_MORE | MSG_DONTWAIT)))
+	if (unlikely((send_flags & ~(IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR |
+				     IORING_OPAQUE_SEND_DATAGRAM)) ||
+		     ((send_flags & IORING_OPAQUE_SEND_LAST) && (req->flags & REQ_F_CQE_SKIP)) ||
+		     READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
+		     (msg_flags & ~(MSG_MORE | MSG_DONTWAIT))))
 		return -EINVAL;
+
+	/*
+	 * Zero-allocation inline command fast path for unframed scalar reuse
+	 * sends: store 32 bytes directly in req->cmd with no async_data pool
+	 * checkout, no registration->refs atomic, and no REQ_F_NEED_CLEANUP.
+	 */
+	if (likely(reg && !send_flags && !READ_ONCE(sqe->addr3) && store->chunk_pool)) {
+		u32 length = READ_ONCE(sqe->len);
+		u64 offset = READ_ONCE(sqe->off);
+		struct io_opaque_send_inline *cmd;
+
+		if (unlikely(!length || length > INT_MAX ||
+			     check_add_overflow(offset, (u64)length, &end)))
+			return -EINVAL;
+		if (unlikely(READ_ONCE(store->dead)))
+			return -ESHUTDOWN;
+		cmd = io_kiocb_to_cmd(req, struct io_opaque_send_inline);
+		cmd->handle = READ_ONCE(sqe->addr);
+		cmd->offset = offset;
+		cmd->store_id = id;
+		cmd->length = length;
+		cmd->msg_flags = msg_flags;
+		if (msg_flags & MSG_DONTWAIT)
+			req->flags |= REQ_F_NOWAIT;
+		return 0;
+	}
+
+	if (reg)
+		refcount_inc(&reg->refs);
 	op = io_opaque_req_get(req, store);
-	if (IS_ERR(op))
+	if (IS_ERR(op)) {
+		io_opaque_registration_put(reg);
 		return PTR_ERR(op);
+	}
 	IO_OPAQUE_SEND_POISON_REQ(op);
 	op->req = req;
 	op->store = store;
-	op->registration = io_opaque_registration_get(req->ctx, id);
+	op->registration = reg;
 	op->stream = NULL;
 	op->data = NULL;
 	INIT_LIST_HEAD(&op->wait);
@@ -8842,6 +9128,10 @@ static void io_opaque_tx_unused(struct io_opaque_store *store, struct io_opaque_
 	lockdep_assert_held(&store->tx_lock);
 	if (!list_empty(&tx->requests) || tx->admitting)
 		return;
+	if (tx->active) {
+		tx->active = false;
+		atomic_dec(&store->tx_active);
+	}
 	/* A failed queue starts clean: the followers it canceled are gone. */
 	tx->failed = false;
 	list_add_tail(&tx->idle, &store->txs_idle);
@@ -8858,6 +9148,10 @@ static void io_opaque_tx_unused(struct io_opaque_store *store, struct io_opaque_
 static void io_opaque_tx_busy(struct io_opaque_store *store, struct io_opaque_tx *tx)
 {
 	lockdep_assert_held(&store->tx_lock);
+	if (!tx->active) {
+		tx->active = true;
+		atomic_inc(&store->tx_active);
+	}
 	if (!list_empty(&tx->idle)) {
 		list_del_init(&tx->idle);
 		store->nr_txs_idle--;
@@ -9313,6 +9607,7 @@ static void io_opaque_ubuf_data_defer_work(struct work_struct *work)
 	struct io_opaque_ubuf_pool *pool =
 		container_of(work, struct io_opaque_ubuf_pool, data_defer_work);
 	struct llist_node *node = llist_del_all(&pool->data_deferred);
+	struct llist_node *dnode = llist_del_all(&pool->tx_data_deferred);
 
 	while (node) {
 		struct llist_node *next = node->next;
@@ -9332,6 +9627,31 @@ static void io_opaque_ubuf_data_defer_work(struct work_struct *work)
 		io_opaque_put(store);
 		io_opaque_ubuf_recycle(u);
 		node = next;
+	}
+	while (dnode) {
+		struct llist_node *next = dnode->next;
+		struct io_opaque_data *data =
+			llist_entry(dnode, struct io_opaque_data, tx_defer_node);
+		struct io_opaque_store *store = data->tx_defer_store;
+		bool damaged = data->tx_defer_damaged;
+		u64 charge;
+
+		if (store->maio && data->pooled && data->mapped &&
+		    READ_ONCE(data->sent) &&
+		    io_opaque_gc_enqueue(store, data, damaged)) {
+			io_opaque_put(store);
+			io_opaque_ubuf_pool_unref(pool);
+			dnode = next;
+			continue;
+		}
+		io_opaque_data_prepare(store, data, false, damaged);
+		charge = io_opaque_data_destroy_prepared(store, data, damaged);
+		if (charge)
+			io_opaque_uncharge_quiet(store, charge);
+		io_opaque_wake_budget_all(store);
+		io_opaque_put(store);
+		io_opaque_ubuf_pool_unref(pool);
+		dnode = next;
 	}
 	io_opaque_ubuf_pool_unref(pool);
 }
@@ -9365,6 +9685,7 @@ static void io_opaque_ubuf_pool_destroy_sync(struct io_opaque_ubuf_pool *pool)
 	irq_work_sync(&pool->maio_defer_work);
 	tasklet_kill(&pool->maio_defer_tasklet);
 	WARN_ON_ONCE(!llist_empty(&pool->data_deferred));
+	WARN_ON_ONCE(!llist_empty(&pool->tx_data_deferred));
 	if (pool->fixed) {
 		io_opaque_mag_destroy(&pool->magazines);
 		WARN_ON_ONCE(magazine_depot_destroy(&pool->depot));
@@ -9399,6 +9720,7 @@ static struct io_opaque_ubuf_pool *io_opaque_ubuf_pool_new(void)
 	init_irq_work(&pool->maio_defer_work, io_opaque_ubuf_maio_defer_work);
 	tasklet_setup(&pool->maio_defer_tasklet, io_opaque_ubuf_maio_defer_tasklet);
 	init_llist_head(&pool->data_deferred);
+	init_llist_head(&pool->tx_data_deferred);
 	INIT_WORK(&pool->data_defer_work, io_opaque_ubuf_data_defer_work);
 	IO_OPAQUE_UBUF_POOL_MADE();
 	return pool;
@@ -9755,6 +10077,81 @@ void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg, bool s
 }
 
 /*
+ * Completion of an embedded per-version reusable tx_uarg. In steady-state
+ * reuse, refcnt stays >= 1 (pinned by the live object), so softirq does a
+ * single atomic decrement and returns immediately. Only when the object was
+ * already freed and the last in-flight skb completes does refcnt hit 0 and
+ * schedule deferred teardown on pool->data_defer_work.
+ */
+static noinline struct io_opaque_tx_shard *
+io_opaque_data_alloc_shards(struct io_opaque_data *data)
+{
+	struct io_opaque_tx_shard *shards, *prev;
+	u8 flags = data->tx_inline_uarg.uarg.flags;
+	u32 i;
+
+	shards = kmalloc_array(IO_OPAQUE_TX_SHARDS, sizeof(*shards),
+			       GFP_ATOMIC | __GFP_ZERO);
+	if (!shards)
+		return NULL;
+	for (i = 0; i < IO_OPAQUE_TX_SHARDS; i++) {
+		shards[i].uarg.type = UBUF_TYPE_IO_OPAQUE_DATA;
+		shards[i].uarg.flags = flags;
+		refcount_set(&shards[i].uarg.refcnt, 1);
+		shards[i].data = data;
+	}
+	prev = cmpxchg(&data->tx_shards, NULL, shards);
+	if (unlikely(prev)) {
+		kfree(shards);
+		return prev;
+	}
+	return shards;
+}
+
+static inline struct ubuf_info *
+io_opaque_data_pick_uarg(struct io_opaque_data *data, struct sock *sk)
+{
+	struct io_opaque_tx_shard *shards = READ_ONCE(data->tx_shards);
+
+	if (likely(!shards)) {
+		struct sock *last = READ_ONCE(data->tx_last_sk);
+
+		if (likely(last == sk))
+			return &data->tx_inline_uarg.uarg;
+		if (!last) {
+			WRITE_ONCE(data->tx_last_sk, sk);
+			return &data->tx_inline_uarg.uarg;
+		}
+		shards = io_opaque_data_alloc_shards(data);
+		if (unlikely(!shards))
+			return &data->tx_inline_uarg.uarg;
+	}
+	return &shards[hash_ptr(sk, ilog2(IO_OPAQUE_TX_SHARDS))].uarg;
+}
+
+void io_opaque_data_uarg_complete(struct sk_buff *skb, struct ubuf_info *uarg,
+				  bool success)
+{
+	struct io_opaque_tx_shard *shard =
+		container_of(uarg, struct io_opaque_tx_shard, uarg);
+	struct io_opaque_data *data;
+	struct io_opaque_ubuf_pool *pool;
+
+	if (unlikely(!success))
+		io_opaque_count(IO_OPAQUE_STAT_SEND_UBUF_COPIED, 1);
+	if (likely(!refcount_dec_and_test(&uarg->refcnt)))
+		return;
+	data = shard->data;
+	if (!atomic_dec_and_test(&data->tx_pending_uargs))
+		return;
+	pool = data->tx_defer_pool;
+	refcount_inc(&pool->refs);
+	llist_add(&data->tx_defer_node, &pool->tx_data_deferred);
+	if (!queue_work(system_dfl_wq, &pool->data_defer_work))
+		io_opaque_ubuf_pool_unref(pool);
+}
+
+/*
  * Give @skb a ubuf of its own, called by TCP before it fills a skb and with
  * the socket owned, where it may sleep. The new ubuf has the one reference
  * that the skb's shinfo owns; the skbs that share the shinfo and the ones
@@ -9804,6 +10201,23 @@ int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 		const struct io_opaque_msg_ubuf *mub =
 			container_of(uarg, struct io_opaque_msg_ubuf, uarg);
 
+		if (likely(mub->direct_data)) {
+			struct ubuf_info *du = mub->data_uarg;
+
+			if (skb_shinfo(skb)->nr_frags && !skb_zcopy_managed(skb))
+				return -EEXIST;
+			if (cur) {
+				if (cur != du ||
+				    skb_shinfo(skb)->nr_frags >=
+				    READ_ONCE(net_hotdata.sysctl_max_skb_frags))
+					return -EEXIST;
+				return 0;
+			}
+			refcount_inc(&du->refcnt);
+			skb_zcopy_init(skb, du);
+			io_opaque_count(IO_OPAQUE_STAT_SEND_MANAGED_SKBS, 1);
+			return 0;
+		}
 		pool = mub->pool;
 		flags = uarg->flags;
 		maio_refs = mub->maio_refs;
@@ -10280,6 +10694,173 @@ static int io_opaque_stream_body_scalar(struct sk_buff *skb,
 		}
 	}
 	return 0;
+}
+
+static u32 io_opaque_skb_expanded_frags(const struct skb_shared_info *shinfo,
+					unsigned int nr)
+{
+	u32 i, total = 0;
+
+	for (i = 0; i < nr; i++) {
+		const skb_frag_t *f = &shinfo->frags[i];
+		struct page *p = skb_frag_page(f);
+
+		if (PageCompound(p))
+			total++;
+		else
+			total += DIV_ROUND_UP((skb_frag_off(f) & (PAGE_SIZE - 1)) +
+					      skb_frag_size(f), PAGE_SIZE);
+	}
+	return total;
+}
+
+/*
+ * Fast-path managed fragment fill for reusable (!SEND_LAST) unframed objects
+ * using the embedded data->tx_uarg and pre-coalesced data->tx_frags[].
+ */
+static int io_opaque_sg_from_iter_data(struct sk_buff *skb,
+				       struct iov_iter *from, size_t length)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	struct msghdr *msg = container_of(from, struct msghdr, msg_iter);
+	struct io_opaque_msg_ubuf *mub =
+		container_of(msg->msg_ubuf, struct io_opaque_msg_ubuf, uarg);
+	struct io_opaque_data *data = mub->data;
+	unsigned int limit = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+	unsigned int nr = shinfo->nr_frags;
+	size_t left = min(from->count, length), added = 0;
+	u32 pos = mub->data_pos;
+	u32 used_order0 = 0;
+	bool check_order0 = data->tx_order0_pages > 1;
+	skb_frag_t *last = NULL;
+	u32 seg_start = 0, i;
+	int ret = 0;
+
+	if (!nr) {
+		shinfo->flags |= SKBFL_MANAGED_FRAG_REFS;
+	} else {
+		if (unlikely(!skb_zcopy_managed(skb)))
+			return -EFAULT;
+		last = &shinfo->frags[nr - 1];
+		if (unlikely(check_order0))
+			used_order0 = io_opaque_skb_expanded_frags(shinfo, nr);
+	}
+
+	/* Common single-frag fast path (all 64B-64KiB dense/contiguous objects). */
+	if (likely(data->tx_nr_frags == 1)) {
+		const struct bio_vec *bv = &data->tx_frags[0];
+		u32 off = bv->bv_offset + pos;
+		size_t part = min_t(size_t, left, bv->bv_len - pos);
+		unsigned long truesize;
+
+		if (last && skb_frag_page(last) == bv->bv_page &&
+		    skb_frag_off(last) + skb_frag_size(last) == off) {
+			if (unlikely(check_order0)) {
+				u32 old_p = DIV_ROUND_UP((skb_frag_off(last) & (PAGE_SIZE - 1)) +
+							 skb_frag_size(last), PAGE_SIZE);
+				u32 new_p = DIV_ROUND_UP((skb_frag_off(last) & (PAGE_SIZE - 1)) +
+							 skb_frag_size(last) + part, PAGE_SIZE);
+
+				if (used_order0 - old_p + new_p > limit)
+					return -EMSGSIZE;
+			}
+			skb_frag_size_add(last, part);
+			truesize = part;
+		} else {
+			if (nr >= limit)
+				return -EMSGSIZE;
+			if (unlikely(check_order0)) {
+				u32 add_p = DIV_ROUND_UP((off & (PAGE_SIZE - 1)) + part, PAGE_SIZE);
+
+				if (used_order0 + add_p > limit)
+					return -EMSGSIZE;
+			}
+			__skb_fill_page_desc_noacc(shinfo, nr++, bv->bv_page, off, part);
+			/*
+			 * Charge PAGE_ALIGN on the first >=512B frag so
+			 * tcp_should_autocork() matches upstream zerocopy,
+			 * without 4x truesize inflation on multi-frag 1 KiB skbs.
+			 */
+			truesize = (nr == 1 && part >= 512) ?
+				   PAGE_ALIGN(part) : part;
+		}
+		shinfo->nr_frags = nr;
+		skb->data_len += part;
+		skb->len += part;
+		skb->truesize += truesize;
+		from->iov_offset += part;
+		from->count -= part;
+		mub->data_pos = pos + part;
+		return 0;
+	}
+
+	{
+		unsigned long truesize = 0;
+
+		for (i = 0; i < data->tx_nr_frags && left; i++) {
+			const struct bio_vec *bv = &data->tx_frags[i];
+			u32 seg_end = seg_start + bv->bv_len;
+			u32 in_seg, off;
+			size_t part;
+
+			if (pos >= seg_end) {
+				seg_start = seg_end;
+				continue;
+			}
+			in_seg = pos - seg_start;
+			part = min_t(size_t, left, bv->bv_len - in_seg);
+			off = bv->bv_offset + in_seg;
+
+			if (last && skb_frag_page(last) == bv->bv_page &&
+			    skb_frag_off(last) + skb_frag_size(last) == off) {
+				if (unlikely(check_order0 && !PageCompound(bv->bv_page))) {
+					u32 old_p = DIV_ROUND_UP((skb_frag_off(last) & (PAGE_SIZE - 1)) +
+								 skb_frag_size(last), PAGE_SIZE);
+					u32 new_p = DIV_ROUND_UP((skb_frag_off(last) & (PAGE_SIZE - 1)) +
+								 skb_frag_size(last) + part, PAGE_SIZE);
+
+					if (used_order0 - old_p + new_p > limit) {
+						ret = -EMSGSIZE;
+						break;
+					}
+					used_order0 = used_order0 - old_p + new_p;
+				}
+				skb_frag_size_add(last, part);
+				truesize += part;
+			} else {
+				if (nr >= limit) {
+					ret = -EMSGSIZE;
+					break;
+				}
+				if (unlikely(check_order0)) {
+					u32 add_p = PageCompound(bv->bv_page) ? 1 :
+						    DIV_ROUND_UP((off & (PAGE_SIZE - 1)) + part, PAGE_SIZE);
+
+					if (used_order0 + add_p > limit) {
+						ret = -EMSGSIZE;
+						break;
+					}
+					used_order0 += add_p;
+				}
+				last = &shinfo->frags[nr];
+				__skb_fill_page_desc_noacc(shinfo, nr++, bv->bv_page, off, part);
+				truesize += (nr == 1 && part >= 512) ?
+					    PAGE_ALIGN(part) : part;
+			}
+			added += part;
+			left -= part;
+			pos += part;
+			seg_start = seg_end;
+		}
+		shinfo->nr_frags = nr;
+		skb->data_len += added;
+		skb->len += added;
+		skb->truesize += truesize;
+		from->iov_offset += added;
+		from->count -= added;
+		mub->data_pos = pos;
+		return ret;
+	}
 }
 
 static int io_opaque_sg_from_iter_stream(struct sk_buff *skb,
@@ -10971,10 +11552,19 @@ static u32 io_opaque_send_build_coalesced(const struct io_opaque_req *op,
 					  struct kvec *kvecs)
 {
 	u32 nr = 0, i, rem, max_body;
+	bool framed = op->prefix_length || op->suffix_length;
 
-	if (op->progress || !(op->prefix_length || op->suffix_length) ||
-	    !op->length || op->length > IO_OPAQUE_COALESCE_BODY_MAX)
+	if (op->progress || !op->length)
 		return 0;
+	if (framed) {
+		if (op->length > IO_OPAQUE_COALESCE_BODY_MAX)
+			return 0;
+	} else {
+		u32 copy_max = READ_ONCE(io_opaque_send_copy_max);
+
+		if (!copy_max || op->length > copy_max)
+			return 0;
+	}
 
 	max_body = IO_OPAQUE_COALESCE_KVECS - (op->prefix_length ? 1 : 0) -
 		   (op->suffix_length ? 1 : 0);
@@ -11033,10 +11623,245 @@ static u32 io_opaque_send_build_coalesced(const struct io_opaque_req *op,
 	return nr;
 }
 
+static noinline struct io_opaque_req *
+io_opaque_send_promote(struct io_kiocb *req, struct io_opaque_registration *reg,
+		       const struct io_opaque_send_inline *cmd)
+{
+	struct io_opaque_store *store = reg->store;
+	struct io_opaque_req *op;
+
+	lockdep_assert_held(&req->ctx->uring_lock);
+	op = io_opaque_req_get(req, store);
+	if (IS_ERR(op))
+		return op;
+	refcount_inc(&reg->refs);
+	IO_OPAQUE_SEND_POISON_REQ(op);
+	op->req = req;
+	op->store = store;
+	op->registration = reg;
+	op->stream = NULL;
+	op->data = NULL;
+	INIT_LIST_HEAD(&op->wait);
+	INIT_LIST_HEAD(&op->cancel);
+	op->progress = 0;
+	op->op = U16_MAX;
+	op->phase = IO_OPAQUE_IDLE;
+	op->canceled = false;
+	op->consumed = false;
+	op->resolved = true;
+	op->tx = NULL;
+	op->framing = NULL;
+	op->frame_charge = 0;
+	op->prefix_length = 0;
+	op->suffix_length = 0;
+	op->total_length = cmd->length;
+	op->tx_started = false;
+	op->send_flags = 0;
+	op->handle = cmd->handle;
+	op->offset = cmd->offset;
+	op->length = cmd->length;
+	op->addr = NULL;
+	op->msg_flags = cmd->msg_flags;
+	return op;
+}
+
+static int io_opaque_send_inline_issue(struct io_kiocb *req, unsigned int issue_flags)
+{
+	struct io_opaque_send_inline *cmd = io_kiocb_to_cmd(req, struct io_opaque_send_inline);
+	struct socket *sock = sock_from_file(req->file);
+	struct io_opaque_registration *reg;
+	struct io_opaque_store *store;
+	struct io_opaque_req *op;
+	struct sock *sk;
+	int ret;
+
+	io_ring_submit_lock(req->ctx, issue_flags);
+	reg = io_opaque_reg_peek(req->ctx, cmd->store_id);
+	if (unlikely(!reg)) {
+		ret = -ENXIO;
+		goto fail_unlock;
+	}
+	store = reg->store;
+	if (unlikely(READ_ONCE(store->dead))) {
+		ret = -ESHUTDOWN;
+		goto fail_unlock;
+	}
+	if (unlikely(!sock || sock->type != SOCK_STREAM ||
+		     sock->sk->sk_protocol != IPPROTO_TCP)) {
+		ret = -EOPNOTSUPP;
+		goto fail_unlock;
+	}
+	sk = sock->sk;
+
+	if (likely(!(issue_flags & IO_URING_F_UNLOCKED) &&
+		   store->chunk_pool &&
+		   refcount_read(&store->users) == 1 &&
+		   !atomic_read(&store->tx_active) &&
+		   !atomic_read(&store->bg_writers) &&
+		   list_empty(&store->copies) &&
+		   !(READ_ONCE(store->policy.flags) & IORING_OPAQUE_POLICY_F_AUTO_COMPACT) &&
+		   io_opaque_send_direct(sk))) {
+		struct io_opaque_data *data = io_opaque_lookup_data_unlocked(store, cmd->handle);
+		u32 copy_max = READ_ONCE(io_opaque_send_copy_max);
+		bool can_copy, can_direct_zc;
+
+		if (unlikely(!data)) {
+			ret = -ESTALE;
+			goto fail_unlock;
+		}
+		ret = io_opaque_send_range(data, cmd->offset, cmd->length);
+		if (unlikely(ret))
+			goto fail_unlock;
+		if (unlikely(!data->chain_validated && io_opaque_chain_check(data))) {
+			ret = -EIO;
+			goto fail_unlock;
+		}
+		can_copy = copy_max && cmd->length <= copy_max &&
+			   data->tx_nr_frags == 1 &&
+			   !PageHighMem(data->tx_frags[0].bv_page);
+		can_direct_zc = !can_copy && data->tx_nr_frags > 0 &&
+				READ_ONCE(store->ubuf_pool) &&
+				io_opaque_sends_managed(sk) &&
+				!((data->tx_inline_uarg.uarg.flags ^
+				   io_opaque_send_ubuf_flags(store)) &
+				  SKBFL_SHARED_FRAG);
+		if (likely(can_copy || can_direct_zc)) {
+			struct msghdr msg __uninitialized;
+			int sec;
+
+			msg.msg_name = NULL;
+			msg.msg_namelen = 0;
+			msg.msg_inq = 0;
+			msg.msg_control = NULL;
+			msg.msg_control_is_user = false;
+			msg.msg_get_inq = false;
+			msg.msg_controllen = 0;
+			msg.msg_flags = MSG_NOSIGNAL | cmd->msg_flags |
+					((issue_flags & IO_URING_F_NONBLOCK) ? MSG_DONTWAIT : 0);
+			msg.msg_ubuf = NULL;
+			msg.sg_from_iter = NULL;
+			sec = security_socket_sendmsg(sock, &msg, cmd->length);
+			if (unlikely(sec)) {
+				ret = sec;
+				goto fail_unlock;
+			}
+			sock_rps_record_flow(sk);
+			lock_sock(sk);
+			if (likely(io_opaque_send_direct(sk) &&
+				   (can_copy || ((sk->sk_route_caps & NETIF_F_SG) &&
+						 !tcp_sk(sk)->repair)))) {
+				if (can_copy) {
+					struct kvec kv;
+					const struct bio_vec *bv = &data->tx_frags[0];
+
+					kv.iov_base = page_address(bv->bv_page) +
+						      bv->bv_offset + cmd->offset;
+					kv.iov_len = cmd->length;
+					iov_iter_kvec(&msg.msg_iter, ITER_SOURCE,
+						      &kv, 1, cmd->length);
+					ret = tcp_sendmsg_locked(sk, &msg, cmd->length);
+					if (ret > 0)
+						io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+				} else {
+					struct io_opaque_msg_ubuf mub __uninitialized;
+
+					mub.uarg = (struct ubuf_info) {
+						.type = UBUF_TYPE_IO_OPAQUE_MSG,
+						.flags = io_opaque_send_ubuf_flags(store),
+					};
+					mub.pool = NULL;
+					mub.data_uarg = io_opaque_data_pick_uarg(data, sk);
+					mub.data = data;
+					mub.data_pos = cmd->offset;
+					mub.direct_data = true;
+					mub.exhausted = false;
+					mub.alloc_fail = false;
+					mub.stream = false;
+					mub.pin_data = false;
+					mub.maio_refs = false;
+					mub.pp_refs = false;
+					mub.can_steal = false;
+					iov_iter_ubuf(&msg.msg_iter, ITER_SOURCE, NULL,
+						      cmd->length);
+					msg.msg_flags |= MSG_ZEROCOPY;
+					msg.msg_ubuf = &mub.uarg;
+					msg.sg_from_iter = io_opaque_sg_from_iter_data;
+					ret = tcp_sendmsg_locked(sk, &msg, cmd->length);
+				}
+				if (trace_sock_send_length_enabled())
+					trace_sock_send_length(sk, ret, 0);
+				if (likely(ret == cmd->length)) {
+					io_req_set_res(req, ret, 0);
+					release_sock(sk);
+					return IOU_COMPLETE;
+				}
+				if (ret == -EAGAIN &&
+				    (issue_flags & IO_URING_F_NONBLOCK) &&
+				    !(req->flags & REQ_F_NOWAIT)) {
+					release_sock(sk);
+					return -EAGAIN;
+				}
+				if (ret > 0 && ret < cmd->length) {
+					op = io_opaque_send_promote(req, reg, cmd);
+					if (IS_ERR(op)) {
+						req_set_fail(req);
+						io_req_set_res(req, ret, 0);
+						release_sock(sk);
+						return IOU_COMPLETE;
+					}
+					refcount_inc(&data->refs);
+					op->data = data;
+					op->progress = ret;
+					op->tx_started = true;
+					io_opaque_send_cursor(op);
+					io_opaque_cursor_advance(op, ret);
+					if (!(req->flags & REQ_F_NOWAIT)) {
+						int jret = io_opaque_tx_join(op, sk);
+
+						if (jret >= 0) {
+							release_sock(sk);
+							return -EAGAIN;
+						}
+					}
+					req_set_fail(req);
+					io_req_set_res(req, ret, 0);
+					release_sock(sk);
+					io_opaque_send_unpin(op);
+					return IOU_COMPLETE;
+				}
+				if (ret == -ERESTARTSYS)
+					ret = -EINTR;
+				req_set_fail(req);
+				io_req_set_res(req, ret, 0);
+				release_sock(sk);
+				return IOU_COMPLETE;
+			}
+			release_sock(sk);
+		}
+	}
+
+	/* Fallback to full io_opaque_req path (io-wq, multi-user, tx_active, etc.). */
+	op = io_opaque_send_promote(req, reg, cmd);
+	if (IS_ERR(op)) {
+		ret = PTR_ERR(op);
+		goto fail_unlock;
+	}
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return io_opaque_send(req, issue_flags);
+
+fail_unlock:
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	req_set_fail(req);
+	io_req_set_res(req, ret, 0);
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return IOU_COMPLETE;
+}
+
 int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 {
-	struct io_opaque_req *op = req->async_data;
-	struct socket *sock = sock_from_file(req->file);
+	struct io_opaque_req *op;
+	struct socket *sock;
 	/*
 	 * Neither is zeroed on entry, as CONFIG_INIT_STACK_ALL_ZERO would: the message
 	 * is zeroed once below, and the msg_ubuf is set when a body is managed.
@@ -11050,6 +11875,11 @@ int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 	bool joined = false, coalesced = false, stream = false, no_stream = false;
 	int ret, sec = 0;
 
+	if (likely(!(req->flags & REQ_F_ASYNC_DATA)))
+		return io_opaque_send_inline_issue(req, issue_flags);
+
+	op = req->async_data;
+	sock = sock_from_file(req->file);
 	if (op->store->rx)
 		return io_opaque_rx_send(req, issue_flags);
 	if (op->send_flags & IORING_OPAQUE_SEND_DATAGRAM)
@@ -11072,6 +11902,134 @@ int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 			goto finish;
 	}
 	sk = sock->sk;
+	if (likely(!(issue_flags & IO_URING_F_UNLOCKED) && !op->progress &&
+		   op->resolved && op->length && !op->prefix_length &&
+		   !op->suffix_length &&
+		   !(op->send_flags & (IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR)) &&
+		   op->store->chunk_pool &&
+		   refcount_read(&op->store->users) == 1 &&
+		   !atomic_read(&op->store->tx_active) &&
+		   !atomic_read(&op->store->bg_writers) &&
+		   list_empty(&op->store->copies) &&
+		   !(READ_ONCE(op->store->policy.flags) & IORING_OPAQUE_POLICY_F_AUTO_COMPACT) &&
+		   io_opaque_send_direct(sk))) {
+		struct io_opaque_store *store = op->store;
+		struct io_opaque_data *data = io_opaque_lookup_data_unlocked(store, op->handle);
+		u32 copy_max = READ_ONCE(io_opaque_send_copy_max);
+		bool can_copy, can_direct_zc;
+
+		if (unlikely(!data)) {
+			ret = -ESTALE;
+			goto finish;
+		}
+		ret = io_opaque_send_range(data, op->offset, op->length);
+		if (unlikely(ret))
+			goto finish;
+		if (unlikely(!data->chain_validated && io_opaque_chain_check(data))) {
+			ret = -EIO;
+			goto finish;
+		}
+		can_copy = copy_max && op->length <= copy_max &&
+			   data->tx_nr_frags == 1 &&
+			   !PageHighMem(data->tx_frags[0].bv_page);
+		can_direct_zc = !can_copy && data->tx_nr_frags > 0 &&
+				READ_ONCE(store->ubuf_pool) &&
+				io_opaque_sends_managed(sk) &&
+				!((data->tx_inline_uarg.uarg.flags ^
+				   io_opaque_send_ubuf_flags(store)) &
+				  SKBFL_SHARED_FRAG);
+		if (likely(can_copy || can_direct_zc)) {
+			memset(&msg, 0, sizeof(msg));
+			msg.msg_flags = io_opaque_send_msg_flags(op, issue_flags);
+			sec = io_opaque_send_security(sock, &msg, op);
+			if (unlikely(sec)) {
+				ret = sec;
+				goto finish;
+			}
+			sock_rps_record_flow(sk);
+			lock_sock(sk);
+			if (likely(io_opaque_send_direct(sk) &&
+				   (can_copy || ((sk->sk_route_caps & NETIF_F_SG) &&
+						 !tcp_sk(sk)->repair)))) {
+				if (can_copy) {
+					const struct bio_vec *bv = &data->tx_frags[0];
+
+					kvecs[0].iov_base = page_address(bv->bv_page) +
+							    bv->bv_offset + op->offset;
+					kvecs[0].iov_len = op->length;
+					iov_iter_kvec(&msg.msg_iter, ITER_SOURCE,
+						      &kvecs[0], 1, op->length);
+					ret = tcp_sendmsg_locked(sk, &msg, op->length);
+					if (ret > 0)
+						io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+				} else {
+					mub.uarg = (struct ubuf_info) {
+						.type = UBUF_TYPE_IO_OPAQUE_MSG,
+						.flags = io_opaque_send_ubuf_flags(store),
+					};
+					mub.pool = NULL;
+					mub.data_uarg = io_opaque_data_pick_uarg(data, sk);
+					mub.data = data;
+					mub.data_pos = op->offset;
+					mub.direct_data = true;
+					mub.exhausted = false;
+					mub.alloc_fail = false;
+					mub.stream = false;
+					mub.pin_data = false;
+					mub.maio_refs = false;
+					mub.pp_refs = false;
+					mub.can_steal = false;
+					iov_iter_ubuf(&msg.msg_iter, ITER_SOURCE, NULL,
+						      op->length);
+					msg.msg_flags |= MSG_ZEROCOPY;
+					msg.msg_ubuf = &mub.uarg;
+					msg.sg_from_iter = io_opaque_sg_from_iter_data;
+					ret = tcp_sendmsg_locked(sk, &msg, op->length);
+				}
+				if (trace_sock_send_length_enabled())
+					trace_sock_send_length(sk, ret, 0);
+				if (likely(ret == op->length)) {
+					io_req_set_res(req, ret, 0);
+					release_sock(sk);
+					return IOU_COMPLETE;
+				}
+				if (ret == -EAGAIN &&
+				    (issue_flags & IO_URING_F_NONBLOCK) &&
+				    !(req->flags & REQ_F_NOWAIT)) {
+					release_sock(sk);
+					return -EAGAIN;
+				}
+				if (ret > 0 && ret < op->length) {
+					refcount_inc(&data->refs);
+					op->data = data;
+					op->progress = ret;
+					op->tx_started = true;
+					io_opaque_send_cursor(op);
+					io_opaque_cursor_advance(op, ret);
+					if (!(req->flags & REQ_F_NOWAIT)) {
+						int jret = io_opaque_tx_join(op, sk);
+
+						if (jret >= 0) {
+							release_sock(sk);
+							return -EAGAIN;
+						}
+					}
+					req_set_fail(req);
+					io_req_set_res(req, ret, 0);
+					release_sock(sk);
+					io_opaque_send_unpin(op);
+					return IOU_COMPLETE;
+				}
+				if (ret == -ERESTARTSYS)
+					ret = -EINTR;
+				req_set_fail(req);
+				io_req_set_res(req, ret, 0);
+				release_sock(sk);
+				return IOU_COMPLETE;
+			}
+			release_sock(sk);
+		}
+	}
 	/*
 	 * An issue that holds the ring lock throughout joins the queue once it owns the
 	 * socket, below. io-wq drops the ring lock for the socket, and a request that
@@ -11167,39 +12125,62 @@ again:
 			.flags = io_opaque_send_ubuf_flags(store),
 		};
 		mub.pool = READ_ONCE(store->ubuf_pool);
-		mub.op = op;
-		mub.sk = sk;
-		mub.pos = op->progress;
 		mub.exhausted = false;
 		mub.alloc_fail = false;
-		mub.stream = true;
-		if (!is_last && mub.pool &&
-		    (is_vec ? (op->store->chunk_pool != NULL) :
-			      (op->data && op->data->chain_store == op->store))) {
-			pin_data = true;
+		mub.direct_data = false;
+		if (!is_last && !is_vec && !op->prefix_length && !op->suffix_length &&
+		    mub.pool && op->data && op->data->tx_nr_frags > 0 &&
+		    !((op->data->tx_inline_uarg.uarg.flags ^ mub.uarg.flags) &
+		      SKBFL_SHARED_FRAG)) {
+			mub.data_uarg = io_opaque_data_pick_uarg(op->data, sk);
+			mub.data = op->data;
+			mub.data_pos = op->offset + op->progress;
+			mub.direct_data = true;
+			mub.stream = false;
+			mub.pin_data = false;
+			mub.maio_refs = false;
+			mub.pp_refs = false;
+			mub.can_steal = false;
+			iov_iter_ubuf(&msg.msg_iter, ITER_SOURCE, NULL,
+				      op->total_length - op->progress);
+			msg.msg_flags |= MSG_ZEROCOPY;
+			msg.msg_ubuf = &mub.uarg;
+			msg.sg_from_iter = io_opaque_sg_from_iter_data;
+			stream = true;
+			body = false;
 		} else {
-			maio_refs = mub.pool && mub.pool->maio &&
-				    io_opaque_send_maio_refs(op);
-			pp_refs = !maio_refs && mub.pool &&
-				  io_opaque_send_pp_refs(op);
+			mub.op = op;
+			mub.sk = sk;
+			mub.pos = op->progress;
+			mub.stream = true;
+			if (!is_last && mub.pool &&
+			    (is_vec ? (op->store->chunk_pool != NULL) :
+				      (op->data && op->data->chain_store == op->store))) {
+				pin_data = true;
+			} else {
+				maio_refs = mub.pool && mub.pool->maio &&
+					    io_opaque_send_maio_refs(op);
+				pp_refs = !maio_refs && mub.pool &&
+					  io_opaque_send_pp_refs(op);
+			}
+			mub.pin_data = pin_data;
+			mub.maio_refs = maio_refs;
+			mub.pp_refs = pp_refs;
+			mub.can_steal = !pin_data && (maio_refs || pp_refs) && !is_vec &&
+					op->consumed && op->data && !op->offset &&
+					op->length == op->data->length &&
+					refcount_read(&op->data->refs) == 1 &&
+					!READ_ONCE(op->data->sent);
+			if (!pin_data && !maio_refs && !pp_refs)
+				io_opaque_send_mark_sent(op);
+			iov_iter_ubuf(&msg.msg_iter, ITER_SOURCE, NULL,
+				      op->total_length - op->progress);
+			msg.msg_flags |= MSG_ZEROCOPY;
+			msg.msg_ubuf = &mub.uarg;
+			msg.sg_from_iter = io_opaque_sg_from_iter_stream;
+			stream = true;
+			body = false;
 		}
-		mub.pin_data = pin_data;
-		mub.maio_refs = maio_refs;
-		mub.pp_refs = pp_refs;
-		mub.can_steal = !pin_data && (maio_refs || pp_refs) && !is_vec &&
-				op->consumed && op->data && !op->offset &&
-				op->length == op->data->length &&
-				refcount_read(&op->data->refs) == 1 &&
-				!READ_ONCE(op->data->sent);
-		if (!pin_data && !maio_refs && !pp_refs)
-			io_opaque_send_mark_sent(op);
-		iov_iter_ubuf(&msg.msg_iter, ITER_SOURCE, NULL,
-			      op->total_length - op->progress);
-		msg.msg_flags |= MSG_ZEROCOPY;
-		msg.msg_ubuf = &mub.uarg;
-		msg.sg_from_iter = io_opaque_sg_from_iter_stream;
-		stream = true;
-		body = false;
 	} else if (coalesced) {
 		/* Prefix, small body, and suffix travel in one tcp_sendmsg_locked() call. */
 	} else if (!op->length) {
@@ -11237,6 +12218,7 @@ again:
 			mub.exhausted = false;
 			mub.alloc_fail = false;
 			mub.stream = false;
+			mub.direct_data = false;
 			mub.pin_data = false;
 			mub.can_steal = false;
 			maio_refs = !op->suffix_length && !op->prefix_length &&
@@ -11321,7 +12303,10 @@ again:
 sent:
 	if (ret > 0) {
 		if (stream) {
-			WARN_ON_ONCE(mub.pos != op->progress + ret);
+			WARN_ON_ONCE((mub.direct_data ? mub.data_pos - op->offset : mub.pos) !=
+				     op->progress + ret);
+			if (mub.direct_data && op->progress + ret < op->total_length)
+				io_opaque_cursor_advance(op, ret);
 			op->progress += ret;
 			if (op->progress < op->total_length &&
 			    (mub.exhausted || mub.alloc_fail)) {

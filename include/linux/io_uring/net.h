@@ -13,6 +13,8 @@ struct ubuf_info;
 #ifdef CONFIG_IO_URING_OPAQUE_OBJ
 void io_opaque_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 			     bool success);
+void io_opaque_data_uarg_complete(struct sk_buff *skb, struct ubuf_info *uarg,
+				  bool success);
 int io_opaque_link_skb(struct sk_buff *skb, struct ubuf_info *uarg);
 #else
 static inline int io_opaque_link_skb(struct sk_buff *skb,

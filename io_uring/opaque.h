@@ -143,6 +143,7 @@ struct io_opaque_req {
 };
 
 int io_opaque_req_pool_init(struct io_ring_ctx *ctx);
+void io_opaque_req_pool_drop_cache(struct io_ring_ctx *ctx);
 void io_opaque_cache_free(struct io_ring_ctx *ctx);
 struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 					const struct io_uring_opaque_config *config);
