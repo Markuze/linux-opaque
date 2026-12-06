@@ -12,6 +12,7 @@
 #include <net/page_pool/memory_provider.h>
 #include <net/rps.h>
 #include <net/tcp.h>
+#include <trace/events/sock.h>
 
 #include "cancel.h"
 #include "io_uring.h"
@@ -115,6 +116,8 @@ static void io_opaque_rx_queue(struct io_opaque_rx_cmd *cmd)
 	if (!cmd || cmd->queued || cmd->poll_armed || cmd->terminal ||
 	    cmd->op.store->rx->executing == cmd)
 		return;
+	if (cmd->park)
+		cmd->op.store->rx->parked_idle--;
 	cmd->queued = true;
 	cmd->op.req->io_task_work.func = io_opaque_rx_work;
 	io_opaque_rx_schedule(cmd->op.req);
@@ -188,6 +191,8 @@ static void io_opaque_rx_park(struct io_opaque_rx_cmd *cmd, u32 reason, u64 need
 	}
 	if (WARN_ON_ONCE(!reason || reason >= ARRAY_SIZE(d->park_count)))
 		return;
+	if (!cmd->park && !cmd->queued)
+		d->parked_idle++;
 	cmd->park = reason;
 	cmd->op.need_bytes = need;
 	cmd->episode++;
@@ -210,6 +215,8 @@ static void io_opaque_rx_resume(struct io_opaque_rx_cmd *cmd)
 {
 	if (!cmd->park)
 		return;
+	if (!cmd->queued)
+		cmd->op.store->rx->parked_idle--;
 	cmd->park = IORING_OPAQUE_RX_NOT_PARKED;
 	cmd->op.need_bytes = 0;
 	/* Do not leave userspace issuing KICKs for the previous park episode. */
@@ -454,8 +461,8 @@ static void io_opaque_rx_object_put_batch(struct io_opaque_rx *d,
 	}
 }
 
-static void io_opaque_rx_object_put(struct io_opaque_rx *d,
-				    struct io_opaque_rx_object *object)
+static noinline void io_opaque_rx_object_put(struct io_opaque_rx *d,
+					     struct io_opaque_rx_object *object)
 {
 	io_opaque_rx_extents_put(d, &object->extents);
 	object->length = 0;
@@ -469,6 +476,42 @@ static void io_opaque_rx_object_put(struct io_opaque_rx *d,
 	} else {
 		list_add(&object->link, &d->free_objects);
 	}
+}
+
+static inline void io_opaque_rx_object_put_fast(struct io_opaque_rx *d,
+						struct io_opaque_rx_object *object)
+{
+	if (likely(object->nr == 1)) {
+		struct io_opaque_rx_extent *ext =
+			list_first_entry(&object->extents,
+					 struct io_opaque_rx_extent, link);
+		struct io_opaque_rx_root *root = ext->root;
+
+		if (likely(root->refs > 1)) {
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
+			d->root_local_puts[root->kind]++;
+#endif
+			zcrx_diag(zcrx_diag_ptr(d->store->maio), ROOT_LOCAL_PUT, 1);
+			root->refs--;
+			ext->root = NULL;
+			list_del(&ext->link);
+			list_add(&ext->link, &d->free_extents);
+			d->extents_free++;
+			object->length = 0;
+			object->nr = 0;
+			object->published = false;
+			object->has_writable = false;
+			d->live--;
+			if (unlikely(object->generation == U32_MAX)) {
+				INIT_LIST_HEAD(&object->link);
+				d->retired_objects++;
+			} else {
+				list_add(&object->link, &d->free_objects);
+			}
+			return;
+		}
+	}
+	io_opaque_rx_object_put(d, object);
 }
 
 static void io_opaque_rx_seal(struct io_opaque_rx *d, struct io_opaque_rx_object *object)
@@ -1216,7 +1259,11 @@ int io_opaque_rx_finish(struct io_opaque_rx_cmd *cmd, int result, bool transport
 	}
 	cmd->terminal = true;
 	cmd->op.result = result;
-	cmd->park = IORING_OPAQUE_RX_NOT_PARKED;
+	if (cmd->park) {
+		if (!cmd->queued)
+			d->parked_idle--;
+		cmd->park = IORING_OPAQUE_RX_NOT_PARKED;
+	}
 	cmd->op.need_bytes = 0;
 	io_opaque_rx_status(cmd, result, true);
 	return max(published, 0);
@@ -1591,6 +1638,8 @@ static int io_opaque_rx_unregister(struct io_ring_ctx *ctx, struct io_opaque_sto
 			return -EBUSY;
 	}
 	/* mmap lookup and publication/removal share mmap_lock; old PTEs pin pages. */
+	if (ctx->opaque_last_rx == store)
+		ctx->opaque_last_rx = NULL;
 	scoped_guard(mutex, &ctx->mmap_lock)
 		xa_erase(&ctx->opaque_stores, id);
 	io_opaque_user_put(store);
@@ -1872,18 +1921,13 @@ static struct io_opaque_rx_cmd *io_opaque_rx_tx_head_for(struct io_opaque_rx *d,
 	return NULL;
 }
 
-static void io_opaque_rx_tx_release(struct io_opaque_rx *d,
-				    struct io_opaque_rx_cmd *cmd,
-				    bool fail_followers)
+static void io_opaque_rx_tx_wake(struct io_opaque_rx *d, struct sock *sk,
+				 bool fail_followers)
 {
-	struct sock *sk = io_opaque_rx_cmd_sk(cmd);
 	struct io_opaque_rx_cmd *w, *next;
 
-	io_opaque_rx_owner(d);
-	if (!cmd->tx_head)
+	if (!sk)
 		return;
-	cmd->tx_head = false;
-	list_del_init(&cmd->tx_link);
 	list_for_each_entry_safe(w, next, &d->tx_waiters, tx_link) {
 		if (io_opaque_rx_cmd_sk(w) != sk)
 			continue;
@@ -1902,15 +1946,27 @@ static void io_opaque_rx_tx_release(struct io_opaque_rx *d,
 	}
 }
 
+static void io_opaque_rx_tx_release(struct io_opaque_rx *d,
+				    struct io_opaque_rx_cmd *cmd,
+				    bool fail_followers)
+{
+	io_opaque_rx_owner(d);
+	if (!cmd->tx_head)
+		return;
+	cmd->tx_head = false;
+	list_del_init(&cmd->tx_link);
+	io_opaque_rx_tx_wake(d, io_opaque_rx_cmd_sk(cmd), fail_followers);
+}
+
 static void io_opaque_rx_tx_object_put(struct io_opaque_rx *d,
 				       struct io_opaque_rx_cmd *cmd)
 {
 	if (!cmd->tx_object)
 		return;
-	io_opaque_rx_object_put(d, cmd->tx_object);
+	io_opaque_rx_object_put_fast(d, cmd->tx_object);
 	cmd->tx_object = NULL;
 	d->freed_objects++;
-	if (!d->closing && !d->error)
+	if (unlikely(d->parked_idle) && !d->closing && !d->error)
 		io_opaque_rx_kick(d);
 }
 
@@ -1921,6 +1977,8 @@ void io_opaque_rx_stop(struct io_opaque_store *store)
 	u32 i;
 
 	io_opaque_rx_owner(d);
+	if (d->ctx && d->ctx->opaque_last_rx == store)
+		d->ctx->opaque_last_rx = NULL;
 	if (d->closing)
 		return;
 	d->closing = true;
@@ -1956,8 +2014,9 @@ void io_opaque_rx_destroy(struct io_opaque_store *store)
 	if (!d)
 		return;
 	io_opaque_rx_owner(d);
-	WARN_ON_ONCE(d->active_commands || d->live || d->record_reservations ||
-		     d->roots_reserved || d->extents_reserved);
+	WARN_ON_ONCE(d->active_commands || d->parked_idle || d->live ||
+		     d->record_reservations || d->roots_reserved ||
+		     d->extents_reserved);
 	WARN_ON_ONCE(store->maio && d->ready && d->copy_free);
 	io_opaque_rx_index_release(d);
 	if (d->roots)
@@ -2128,7 +2187,7 @@ int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 			   struct io_opaque_store *store)
 {
 	struct io_opaque_rx *d = store->rx;
-	struct io_opaque_rx_cmd *cmd;
+	struct io_opaque_send_inline *cmd;
 	u16 send_flags = READ_ONCE(sqe->ioprio);
 	u32 msg_flags = READ_ONCE(sqe->msg_flags);
 	u64 addr3 = READ_ONCE(sqe->addr3);
@@ -2157,29 +2216,18 @@ int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 		return -EINVAL;
 	if (check_add_overflow(offset, (u64)length, &end))
 		return -EOVERFLOW;
-	if (list_empty(&d->free_commands))
+	if (unlikely(list_empty(&d->free_commands)))
 		return -ENOMEM;
-	cmd = list_first_entry(&d->free_commands, struct io_opaque_rx_cmd, free);
-	list_del(&cmd->free);
-	memset(cmd, 0, sizeof(*cmd));
-	INIT_LIST_HEAD(&cmd->ready);
-	INIT_LIST_HEAD(&cmd->tx_link);
-	INIT_LIST_HEAD(&cmd->op.cancel);
-	INIT_LIST_HEAD(&cmd->op.wait);
-	cmd->op.req = req;
-	cmd->op.store = store;
-	cmd->op.op = U16_MAX;
-	cmd->op.send_flags = send_flags;
-	cmd->op.msg_flags = msg_flags;
-	cmd->op.handle = handle;
-	cmd->op.offset = offset;
-	cmd->op.length = length;
-	cmd->op.total_length = length;
+	cmd = io_kiocb_to_cmd(req, struct io_opaque_send_inline);
+	cmd->handle = handle;
+	cmd->offset = offset;
+	cmd->store_id = READ_ONCE(sqe->opaque_store_id);
+	cmd->length = length;
+	cmd->msg_flags = msg_flags;
+	cmd->send_flags = send_flags;
+	cmd->rx_store = true;
 	if (msg_flags & MSG_DONTWAIT)
 		req->flags |= REQ_F_NOWAIT;
-	d->active_commands++;
-	req->async_data = &cmd->op;
-	req->flags |= REQ_F_ASYNC_DATA | REQ_F_NEED_CLEANUP;
 	return 0;
 }
 
@@ -2983,7 +3031,398 @@ static void io_opaque_rx_mark_stolen(struct io_opaque_rx *d,
 	}
 }
 
-int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
+static noinline struct io_opaque_rx_cmd *
+io_opaque_rx_send_promote(struct io_kiocb *req, struct io_opaque_store *store,
+			  const struct io_opaque_send_inline *cmd)
+{
+	struct io_opaque_rx *d = store->rx;
+	struct io_opaque_rx_cmd *rcmd;
+
+	if (unlikely(list_empty(&d->free_commands)))
+		return ERR_PTR(-ENOMEM);
+	rcmd = list_first_entry(&d->free_commands, struct io_opaque_rx_cmd, free);
+	list_del(&rcmd->free);
+	INIT_LIST_HEAD(&rcmd->ready);
+	INIT_LIST_HEAD(&rcmd->tx_link);
+	INIT_LIST_HEAD(&rcmd->op.cancel);
+	INIT_LIST_HEAD(&rcmd->op.wait);
+	rcmd->op.req = req;
+	rcmd->op.store = store;
+	rcmd->op.op = U16_MAX;
+	rcmd->op.send_flags = cmd->send_flags;
+	rcmd->op.msg_flags = cmd->msg_flags;
+	rcmd->op.handle = cmd->handle;
+	rcmd->op.offset = cmd->offset;
+	rcmd->op.length = cmd->length;
+	rcmd->op.total_length = cmd->length;
+	rcmd->op.progress = 0;
+	rcmd->op.canceled = false;
+	rcmd->op.consumed = false;
+	rcmd->stream = NULL;
+	rcmd->builder = NULL;
+	rcmd->tx_object = NULL;
+	rcmd->tx_head = false;
+	rcmd->queued = false;
+	rcmd->poll_armed = false;
+	rcmd->terminal = false;
+	rcmd->park = IORING_OPAQUE_RX_NOT_PARKED;
+	d->active_commands++;
+	req->async_data = &rcmd->op;
+	req->flags |= REQ_F_ASYNC_DATA | REQ_F_NEED_CLEANUP;
+	return rcmd;
+}
+
+static inline int io_opaque_rx_send_inline_done(struct io_kiocb *req,
+						struct io_opaque_store *store,
+						const struct io_opaque_send_inline *cmd,
+						struct io_opaque_rx_object *object,
+						unsigned int issue_flags,
+						int ret, bool consumed)
+{
+	struct io_opaque_rx *d = store->rx;
+	bool steal_last = !!(cmd->send_flags & IORING_OPAQUE_SEND_LAST);
+
+	if (likely(ret == cmd->length)) {
+		if (steal_last || consumed) {
+			object->published = false;
+			io_opaque_rx_object_put_fast(d, object);
+			d->freed_objects++;
+			consumed = true;
+			if (unlikely(d->parked_idle) && !d->closing && !d->error)
+				io_opaque_rx_kick(d);
+		}
+		if (unlikely(d->error && !d->closing))
+			io_opaque_rx_stop(d->store);
+		io_req_set_res32(req, ret,
+				 consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0,
+				 0, 0);
+		return IOU_COMPLETE;
+	}
+	if (((ret > 0 && ret < cmd->length) ||
+	     (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK))) &&
+	    !(req->flags & REQ_F_NOWAIT)) {
+		struct io_opaque_rx_cmd *rcmd;
+
+		rcmd = io_opaque_rx_send_promote(req, store, cmd);
+		if (!IS_ERR(rcmd)) {
+			if (steal_last || consumed) {
+				object->published = false;
+				rcmd->tx_object = object;
+				rcmd->op.consumed = true;
+			}
+			if (ret > 0)
+				rcmd->op.progress = ret;
+			rcmd->tx_head = true;
+			list_add_tail(&rcmd->tx_link, &d->tx_heads);
+			return -EAGAIN;
+		}
+		if (ret < 0)
+			ret = PTR_ERR(rcmd);
+	}
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	if (consumed || (steal_last && ret > 0)) {
+		object->published = false;
+		io_opaque_rx_object_put_fast(d, object);
+		d->freed_objects++;
+		consumed = true;
+		if (unlikely(d->parked_idle) && !d->closing && !d->error)
+			io_opaque_rx_kick(d);
+	}
+	if (d->error && !d->closing)
+		io_opaque_rx_stop(d->store);
+	req_set_fail(req);
+	io_req_set_res32(req, ret, consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0,
+			 0, 0);
+	return IOU_COMPLETE;
+}
+
+static noinline int io_opaque_rx_send_bvec_inline(struct io_kiocb *req,
+						  struct io_opaque_store *store,
+						  const struct io_opaque_send_inline *cmd,
+						  struct io_opaque_rx_object *object,
+						  struct socket *sock,
+						  struct sock *sk,
+						  unsigned int issue_flags)
+{
+	struct io_opaque_rx *d = store->rx;
+	struct bio_vec bv[IO_OPAQUE_RX_SEND_BVECS];
+	struct io_opaque_rx_extent *extent;
+	struct msghdr msg __uninitialized;
+	u64 off = cmd->offset, position = 0;
+	u32 remaining = cmd->length, done = 0, nr = 0;
+	u32 steal_in = 0, steal_out = 0;
+	u32 copy_max = READ_ONCE(io_opaque_send_copy_max);
+	bool steal_last = !!(cmd->send_flags & IORING_OPAQUE_SEND_LAST);
+	bool zero_copy = !(copy_max && remaining <= copy_max);
+	bool maio_refs = zero_copy && d->store->maio &&
+			 d->store->ubuf_pool && d->store->ubuf_pool->maio;
+	bool pp_refs = zero_copy && IS_ENABLED(CONFIG_PAGE_POOL) &&
+		       !d->store->maio && d->store->ubuf_pool;
+	bool consumed = false;
+	int ret;
+
+	list_for_each_entry(extent, &object->extents, link) {
+		u32 start, bytes;
+
+		if (off >= position + extent->length) {
+			position += extent->length;
+			continue;
+		}
+		if (nr == ARRAY_SIZE(bv)) {
+			ret = -EIO;
+			goto done;
+		}
+		start = off - position;
+		bytes = min(remaining - done, extent->length - start);
+		if (extent->root->kind == IO_OPAQUE_RX_COPY)
+			zero_copy = false;
+		if (maio_refs &&
+		    extent->root->kind != IO_OPAQUE_RX_MAIO_POOL &&
+		    extent->root->kind != IO_OPAQUE_RX_MAIO_COPY)
+			maio_refs = false;
+		if (pp_refs && extent->root->kind != IO_OPAQUE_RX_POOL)
+			pp_refs = false;
+		if (steal_last && extent->root->refs == 1 &&
+		    !extent->root->ref_stolen &&
+		    start + bytes == extent->length &&
+		    ((maio_refs && extent->root->kind == IO_OPAQUE_RX_MAIO_POOL) ||
+		     (pp_refs && extent->root->kind == IO_OPAQUE_RX_POOL)))
+			steal_in |= BIT(nr);
+		bvec_set_page(&bv[nr++], extent->root->page, bytes,
+			      extent->offset + start);
+		done += bytes;
+		off += bytes;
+		position += extent->length;
+		if (done == remaining)
+			break;
+	}
+	if (done != remaining || !nr) {
+		ret = -EIO;
+		goto done;
+	}
+	if (!zero_copy || (!maio_refs && !pp_refs))
+		steal_in = 0;
+
+	msg.msg_name = NULL;
+	msg.msg_namelen = 0;
+	msg.msg_inq = 0;
+	msg.msg_control = NULL;
+	msg.msg_control_is_user = false;
+	msg.msg_get_inq = false;
+	msg.msg_controllen = 0;
+	msg.msg_flags = MSG_NOSIGNAL | cmd->msg_flags |
+			((issue_flags & IO_URING_F_NONBLOCK) ? MSG_DONTWAIT : 0);
+	msg.msg_ubuf = NULL;
+	msg.sg_from_iter = NULL;
+	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, remaining);
+
+	if (io_opaque_send_direct(sk)) {
+		ret = security_socket_sendmsg(sock, &msg, remaining);
+		if (ret)
+			goto done;
+		sock_rps_record_flow(sk);
+		lock_sock(sk);
+		if (io_opaque_send_direct(sk)) {
+			ret = io_opaque_tcp_send_bvec(d->store, sk, &msg,
+						      zero_copy, maio_refs,
+						      pp_refs, bv, nr,
+						      steal_in, &steal_out);
+			release_sock(sk);
+			if (steal_out) {
+				io_opaque_rx_mark_stolen(d, object, cmd->offset,
+							 steal_out);
+				object->published = false;
+				consumed = true;
+			}
+			goto done;
+		}
+		release_sock(sk);
+	}
+	if (zero_copy)
+		msg.msg_flags |= MSG_SPLICE_PAGES;
+	ret = sock_sendmsg(sock, &msg);
+done:
+	return io_opaque_rx_send_inline_done(req, store, cmd, object,
+					     issue_flags, ret, consumed);
+}
+
+int io_opaque_rx_send_inline_issue(struct io_kiocb *req,
+				   struct io_opaque_store *store,
+				   const struct io_opaque_send_inline *cmd,
+				   unsigned int issue_flags)
+{
+	struct io_opaque_rx *d = store->rx;
+	struct socket *sock = sock_from_file(req->file);
+	struct io_opaque_rx_object *object;
+	struct sock *sk;
+	u32 copy_max = READ_ONCE(io_opaque_send_copy_max);
+	int ret;
+
+	if (unlikely(d->ctx != req->ctx))
+		return -EXDEV;
+	io_opaque_rx_owner(d);
+	if (unlikely(test_bit(IO_CHECK_CQ_DROPPED_BIT, &d->ctx->check_cq)))
+		io_opaque_rx_cq_loss(d);
+	if (unlikely(d->closing || d->error)) {
+		ret = d->error ?: -ESHUTDOWN;
+		goto fail;
+	}
+	if (unlikely(!sock || sock->type != SOCK_STREAM ||
+		     sock->sk->sk_protocol != IPPROTO_TCP)) {
+		ret = -EOPNOTSUPP;
+		goto fail;
+	}
+	sk = sock->sk;
+	if (unlikely(!list_empty(&d->tx_heads) && io_opaque_rx_tx_head_for(d, sk))) {
+		struct io_opaque_rx_cmd *rcmd;
+
+		rcmd = io_opaque_rx_send_promote(req, store, cmd);
+		if (IS_ERR(rcmd)) {
+			ret = PTR_ERR(rcmd);
+			goto fail;
+		}
+		list_add_tail(&rcmd->tx_link, &d->tx_waiters);
+		list_add_tail(&rcmd->op.cancel, &req->ctx->opaque_waits);
+		return IOU_ISSUE_SKIP_COMPLETE;
+	}
+	object = io_opaque_rx_lookup(d, cmd->handle);
+	if (unlikely(!object)) {
+		ret = -ESTALE;
+		goto fail;
+	}
+	if (unlikely(cmd->offset > object->length ||
+		     cmd->length > object->length - cmd->offset)) {
+		ret = -ERANGE;
+		goto fail;
+	}
+	if (copy_max && cmd->length <= copy_max && object->nr == 1 &&
+	    io_opaque_send_direct(sk)) {
+		struct io_opaque_rx_extent *extent;
+
+		extent = list_first_entry(&object->extents,
+					  struct io_opaque_rx_extent, link);
+		if (likely(!PageHighMem(extent->root->page))) {
+			struct msghdr msg __uninitialized;
+			struct kvec kv;
+
+			msg.msg_name = NULL;
+			msg.msg_namelen = 0;
+			msg.msg_inq = 0;
+			msg.msg_control = NULL;
+			msg.msg_control_is_user = false;
+			msg.msg_get_inq = false;
+			msg.msg_controllen = 0;
+			msg.msg_flags = MSG_NOSIGNAL | cmd->msg_flags |
+					((issue_flags & IO_URING_F_NONBLOCK) ?
+					 MSG_DONTWAIT : 0);
+			msg.msg_ubuf = NULL;
+			msg.sg_from_iter = NULL;
+			kv.iov_base = page_address(extent->root->page) +
+				      extent->offset + cmd->offset;
+			kv.iov_len = cmd->length;
+			iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &kv, 1,
+				      cmd->length);
+			ret = security_socket_sendmsg(sock, &msg, cmd->length);
+			if (unlikely(ret))
+				goto fail;
+			sock_rps_record_flow(sk);
+			lock_sock(sk);
+			if (likely(io_opaque_send_direct(sk))) {
+				ret = tcp_sendmsg_locked(sk, &msg, cmd->length);
+				release_sock(sk);
+				if (trace_sock_send_length_enabled())
+					trace_sock_send_length(sk, ret, 0);
+				return io_opaque_rx_send_inline_done(req, store,
+								     cmd, object,
+								     issue_flags,
+								     ret, false);
+			}
+			release_sock(sk);
+		}
+	}
+	return io_opaque_rx_send_bvec_inline(req, store, cmd, object, sock, sk,
+					     issue_flags);
+
+fail:
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	if (d->error && !d->closing)
+		io_opaque_rx_stop(d->store);
+	req_set_fail(req);
+	io_req_set_res32(req, ret, 0, 0, 0);
+	return IOU_COMPLETE;
+}
+
+static struct io_opaque_rx_cmd *
+io_opaque_rx_next_waiter(struct io_opaque_rx *d, struct sock *sk)
+{
+	struct io_opaque_rx_cmd *w;
+
+	list_for_each_entry(w, &d->tx_waiters, tx_link)
+		if (io_opaque_rx_cmd_sk(w) == sk)
+			return w;
+	return NULL;
+}
+
+static int __io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags,
+			       bool drain);
+
+static void io_opaque_rx_tx_drain(struct io_opaque_rx *d, struct sock *sk,
+				  unsigned int issue_flags)
+{
+	struct io_opaque_rx_cmd *w;
+	unsigned int drained = 0;
+
+	if (unlikely(!sk || list_empty(&d->tx_waiters)))
+		return;
+	while ((w = io_opaque_rx_next_waiter(d, sk)) != NULL) {
+		struct io_kiocb *wreq = w->op.req;
+		int wret;
+
+		list_del_init(&w->tx_link);
+		list_del_init(&w->op.cancel);
+		if (unlikely(d->closing || d->error || w->op.canceled ||
+			     drained >= 64 || need_resched())) {
+			WARN_ON_ONCE(io_opaque_rx_tx_head_for(d, sk));
+			w->tx_head = true;
+			list_add_tail(&w->tx_link, &d->tx_heads);
+			wreq->io_task_work.func = io_req_task_submit;
+			io_opaque_rx_schedule(wreq);
+			return;
+		}
+		WARN_ON_ONCE(io_opaque_rx_tx_head_for(d, sk));
+		w->tx_head = true;
+		list_add_tail(&w->tx_link, &d->tx_heads);
+		wret = __io_opaque_rx_send(wreq, issue_flags, false);
+		if (wret == IOU_COMPLETE) {
+			bool fail_rest = w->op.progress > 0 &&
+					 w->op.progress < w->op.total_length;
+
+			io_req_complete_defer(wreq);
+			drained++;
+			if (unlikely(fail_rest)) {
+				io_opaque_rx_tx_wake(d, sk, true);
+				return;
+			}
+			continue;
+		}
+		if (wret == -EAGAIN) {
+			wreq->io_task_work.func = io_req_task_submit;
+			io_opaque_rx_schedule(wreq);
+			return;
+		}
+		w->tx_head = false;
+		list_del_init(&w->tx_link);
+		req_set_fail(wreq);
+		io_req_set_res32(wreq, wret, 0, 0, 0);
+		io_req_complete_defer(wreq);
+		drained++;
+	}
+}
+
+static int __io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags,
+			       bool drain)
 {
 	struct io_opaque_rx_cmd *cmd = req->async_data;
 	struct io_opaque_rx *d = cmd->op.store->rx;
@@ -2992,15 +3431,14 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 	struct io_opaque_rx_object *object;
 	struct io_opaque_rx_extent *extent;
 	struct msghdr msg = {};
-	struct sock *sk;
+	struct sock *sk = NULL;
 	u64 off, start_off, position = 0;
 	u32 remaining, done = 0, nr = 0;
 	u32 steal_in = 0, steal_out = 0;
-	bool zero_copy = true;
+	u32 copy_max = READ_ONCE(io_opaque_send_copy_max);
+	bool zero_copy;
 	bool steal_last = !!(cmd->op.send_flags & IORING_OPAQUE_SEND_LAST);
-	bool maio_refs = d->store->maio && d->store->ubuf_pool && d->store->ubuf_pool->maio;
-	bool pp_refs = IS_ENABLED(CONFIG_PAGE_POOL) && !d->store->maio &&
-		       d->store->ubuf_pool;
+	bool maio_refs, pp_refs, was_head, fail_followers;
 	int ret;
 
 	/* Exclusive RX state is owner-local; never enter from io-wq. */
@@ -3039,6 +3477,41 @@ int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
 	off = cmd->op.offset + cmd->op.progress;
 	start_off = off;
 	remaining = cmd->op.total_length - cmd->op.progress;
+	if (copy_max && remaining <= copy_max && object->nr == 1 &&
+	    io_opaque_send_direct(sk)) {
+		extent = list_first_entry(&object->extents,
+					  struct io_opaque_rx_extent, link);
+		if (likely(!PageHighMem(extent->root->page))) {
+			struct kvec kv;
+
+			msg.msg_flags = MSG_NOSIGNAL | cmd->op.msg_flags;
+			if (issue_flags & IO_URING_F_NONBLOCK)
+				msg.msg_flags |= MSG_DONTWAIT;
+			kv.iov_base = page_address(extent->root->page) +
+				      extent->offset + off;
+			kv.iov_len = remaining;
+			iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &kv, 1,
+				      remaining);
+			ret = security_socket_sendmsg(sock, &msg, remaining);
+			if (unlikely(ret))
+				goto sent;
+			sock_rps_record_flow(sk);
+			lock_sock(sk);
+			if (likely(io_opaque_send_direct(sk))) {
+				ret = tcp_sendmsg_locked(sk, &msg, remaining);
+				release_sock(sk);
+				if (trace_sock_send_length_enabled())
+					trace_sock_send_length(sk, ret, 0);
+				goto sent;
+			}
+			release_sock(sk);
+		}
+	}
+	zero_copy = !(copy_max && remaining <= copy_max);
+	maio_refs = zero_copy && d->store->maio && d->store->ubuf_pool &&
+		    d->store->ubuf_pool->maio;
+	pp_refs = zero_copy && IS_ENABLED(CONFIG_PAGE_POOL) &&
+		  !d->store->maio && d->store->ubuf_pool;
 	list_for_each_entry(extent, &object->extents, link) {
 		u32 start, bytes;
 
@@ -3152,16 +3625,34 @@ finish:
 		req_set_fail(req);
 	if (cmd->op.progress)
 		ret = cmd->op.progress;
-	io_opaque_rx_tx_release(d, cmd,
-				cmd->op.progress > 0 &&
-				cmd->op.progress < cmd->op.total_length);
+	fail_followers = cmd->op.progress > 0 &&
+			 cmd->op.progress < cmd->op.total_length;
+	was_head = cmd->tx_head;
+	if (was_head) {
+		cmd->tx_head = false;
+		list_del_init(&cmd->tx_link);
+	}
 	io_opaque_rx_tx_object_put(d, cmd);
 	if (d->error && !d->closing)
 		io_opaque_rx_stop(d->store);
 	io_req_set_res32(req, ret,
 			 cmd->op.consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0,
 			 0, 0);
+	if (was_head && drain) {
+		if (!fail_followers && !d->closing && !d->error &&
+		    (issue_flags & IO_URING_F_COMPLETE_DEFER))
+			io_opaque_rx_tx_drain(d, sk ?: io_opaque_rx_cmd_sk(cmd),
+					      issue_flags);
+		else
+			io_opaque_rx_tx_wake(d, sk ?: io_opaque_rx_cmd_sk(cmd),
+					     fail_followers);
+	}
 	return IOU_COMPLETE;
+}
+
+int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags)
+{
+	return __io_opaque_rx_send(req, issue_flags, true);
 }
 
 static void io_opaque_rx_work(struct io_tw_req tw_req, io_tw_token_t tw)
@@ -3172,6 +3663,8 @@ static void io_opaque_rx_work(struct io_tw_req tw_req, io_tw_token_t tw)
 
 	io_tw_lock(req->ctx, tw);
 	cmd->queued = false;
+	if (cmd->park)
+		cmd->op.store->rx->parked_idle++;
 	if (tw.cancel)
 		cmd->op.canceled = true;
 	ret = io_opaque_rx_run(cmd);

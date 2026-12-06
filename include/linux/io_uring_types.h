@@ -510,6 +510,8 @@ struct io_ring_ctx {
 	struct xarray			opaque_registrations;
 	/* Lazy ring-local RX identity state, protected by uring_lock. */
 	struct io_opaque_rx_ids		*opaque_rx_ids;
+	struct io_opaque_store		*opaque_last_rx;
+	u32				opaque_last_rx_id;
 	bool				opaque_stores_dying;
 #endif
 

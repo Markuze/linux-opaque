@@ -210,6 +210,7 @@ struct io_opaque_rx {
 	u32 live;
 	u32 record_reservations;
 	u32 active_commands;
+	u32 parked_idle;
 	u32 retired_objects;
 	u32 visits;
 	u32 activation_bytes;
@@ -231,6 +232,10 @@ int io_opaque_rx_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 int io_opaque_rx_issue(struct io_kiocb *req, unsigned int issue_flags);
 int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 			   struct io_opaque_store *store);
+int io_opaque_rx_send_inline_issue(struct io_kiocb *req,
+				   struct io_opaque_store *store,
+				   const struct io_opaque_send_inline *cmd,
+				   unsigned int issue_flags);
 int io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags);
 void io_opaque_rx_cleanup(struct io_kiocb *req);
 bool io_opaque_rx_cancel(struct io_opaque_req *op);

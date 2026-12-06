@@ -862,6 +862,17 @@ extern bool io_opaque_copy_per_page;
 extern unsigned int io_opaque_send_copy_max;
 extern bool io_opaque_send_managed;
 
+struct io_opaque_send_inline {
+	struct file *file;
+	u64 handle;
+	u64 offset;
+	u32 store_id;
+	u32 length;
+	u32 msg_flags;
+	u16 send_flags;
+	bool rx_store;
+};
+
 #define IO_OPAQUE_SLOT_CACHE_MAX	32
 #define IO_OPAQUE_SLOT_CACHE_BATCH	16
 
