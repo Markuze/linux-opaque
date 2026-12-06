@@ -381,6 +381,7 @@ struct io_opaque_data {
 	/* Expanded order-0 pages across tx_frags (for safe downgrade cap <= MAX_SKB_FRAGS). */
 	u8 tx_order0_pages;
 	bool tx_defer_damaged;
+	bool tx_cache_built;
 	struct bio_vec tx_frags[4];
 	/*
 	 * Reusable embedded ubuf_info for !SEND_LAST zero-copy TX. Single-socket
@@ -861,6 +862,22 @@ extern bool io_opaque_copy_per_page;
 extern unsigned int io_opaque_send_copy_max;
 extern bool io_opaque_send_managed;
 
+#define IO_OPAQUE_SLOT_CACHE_MAX	32
+#define IO_OPAQUE_SLOT_CACHE_BATCH	16
+
+/*
+ * Per-CPU handle slot cache. Cached indices remain marked used in store->objects
+ * with slot->data == NULL and slot->generation < IO_OPAQUE_GENERATION_MAX so
+ * reserve/free stay CPU-local (lockless for single-ring stores, per-CPU lock
+ * for shared stores) without taking store->tables on the hot path.
+ */
+struct io_opaque_slot_cache {
+	spinlock_t lock; /* Serializes cross-CPU drain/stat and shared-store access. */
+	u32 count;
+	s32 nr_objects_delta;
+	u32 slots[IO_OPAQUE_SLOT_CACHE_MAX];
+} ____cacheline_aligned_in_smp;
+
 struct io_opaque_store {
 	refcount_t refs;
 	refcount_t users;
@@ -1040,6 +1057,9 @@ struct io_opaque_store {
 	bool gc_low;
 	/* Non-NULL only for a new, unexportable single-ring capture store. */
 	struct io_opaque_rx *rx;
+	/* Per-CPU slot index cache and single-ring lockless handle fast path. */
+	struct io_opaque_slot_cache __percpu *slot_cache;
+	atomic_t ever_shared;
 };
 
 int io_opaque_handoffs_init(struct io_opaque_store *store, u32 nr_roots);
@@ -1106,7 +1126,7 @@ static __always_inline struct io_opaque_slot *io_opaque_lookup_inline(struct io_
 	if (!handle)
 		return NULL;
 	slot = io_opaque_slot_at(store, io_opaque_index(handle));
-	if (!slot || slot->generation != handle >> IO_OPAQUE_INDEX_BITS)
+	if (!slot || READ_ONCE(slot->generation) != handle >> IO_OPAQUE_INDEX_BITS)
 		return NULL;
 	return slot;
 }

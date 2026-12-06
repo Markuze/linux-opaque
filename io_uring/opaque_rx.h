@@ -47,10 +47,12 @@ struct io_opaque_rx_extent {
 struct io_opaque_rx_object {
 	struct list_head link;
 	struct list_head extents;
+	u64 free_mark;
 	u32 generation;
 	u32 length;
 	u32 nr;
 	bool published;
+	bool has_writable;
 };
 
 struct io_opaque_rx_stream;
@@ -176,7 +178,12 @@ struct io_opaque_rx {
 	u64 objects_built;
 	u64 vectors;
 	u64 free_batches;
+	u64 free_seq;
 	u64 freed_objects;
+	union {
+		struct page *maio[32];
+		netmem_ref pp[32];
+	} free_batch;
 	u64 parks;
 	/* Owner-local, domain-lifetime history; not conditional diagnostics. */
 	u64 park_reason_mask;

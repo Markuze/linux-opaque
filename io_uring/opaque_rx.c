@@ -384,31 +384,44 @@ static void io_opaque_rx_extent_put(struct io_opaque_rx *d,
 	d->extents_free++;
 }
 
+static void io_opaque_rx_extents_put_batch(struct io_opaque_rx *d,
+					   struct list_head *head,
+					   struct page **maio_pages,
+					   u32 *nr_maio, u32 max_maio,
+					   netmem_ref *pp_netmems,
+					   u32 *nr_pp, u32 max_pp)
+{
+	struct io_opaque_rx_extent *extent, *next;
+
+	list_for_each_entry_safe(extent, next, head, link) {
+		list_del(&extent->link);
+		if (d->store->maio)
+			io_opaque_rx_root_put_batch(d, extent->root,
+						    maio_pages, nr_maio,
+						    max_maio,
+						    NULL, NULL, 0);
+		else
+			io_opaque_rx_root_put_batch(d, extent->root,
+						    NULL, NULL, 0,
+						    pp_netmems, nr_pp,
+						    max_pp);
+		extent->root = NULL;
+		list_add(&extent->link, &d->free_extents);
+		d->extents_free++;
+	}
+}
+
 static void io_opaque_rx_extents_put(struct io_opaque_rx *d, struct list_head *head)
 {
 	union {
 		struct page *maio[32];
 		netmem_ref pp[32];
 	} batch;
-	struct io_opaque_rx_extent *extent, *next;
 	u32 nr_maio = 0, nr_pp = 0;
 
-	list_for_each_entry_safe(extent, next, head, link) {
-		list_del(&extent->link);
-		if (d->store->maio)
-			io_opaque_rx_root_put_batch(d, extent->root,
-						    batch.maio, &nr_maio,
-						    ARRAY_SIZE(batch.maio),
-						    NULL, NULL, 0);
-		else
-			io_opaque_rx_root_put_batch(d, extent->root,
-						    NULL, NULL, 0,
-						    batch.pp, &nr_pp,
-						    ARRAY_SIZE(batch.pp));
-		extent->root = NULL;
-		list_add(&extent->link, &d->free_extents);
-		d->extents_free++;
-	}
+	io_opaque_rx_extents_put_batch(d, head, batch.maio, &nr_maio,
+				       ARRAY_SIZE(batch.maio), batch.pp,
+				       &nr_pp, ARRAY_SIZE(batch.pp));
 	if (nr_maio) {
 		zcrx_diag_migrate_begin(zcrx_diag_ptr(d->store->maio));
 		io_zcrx_maio_page_put_batch(d->store->maio, batch.maio,
@@ -419,6 +432,28 @@ static void io_opaque_rx_extents_put(struct io_opaque_rx *d, struct list_head *h
 		io_opaque_rx_pp_put_batch(batch.pp, nr_pp);
 }
 
+static void io_opaque_rx_object_put_batch(struct io_opaque_rx *d,
+					  struct io_opaque_rx_object *object,
+					  struct page **maio_pages,
+					  u32 *nr_maio, u32 max_maio,
+					  netmem_ref *pp_netmems,
+					  u32 *nr_pp, u32 max_pp)
+{
+	io_opaque_rx_extents_put_batch(d, &object->extents, maio_pages, nr_maio,
+				       max_maio, pp_netmems, nr_pp, max_pp);
+	object->length = 0;
+	object->nr = 0;
+	object->published = false;
+	object->has_writable = false;
+	d->live--;
+	if (object->generation == U32_MAX) {
+		INIT_LIST_HEAD(&object->link);
+		d->retired_objects++;
+	} else {
+		list_add(&object->link, &d->free_objects);
+	}
+}
+
 static void io_opaque_rx_object_put(struct io_opaque_rx *d,
 				    struct io_opaque_rx_object *object)
 {
@@ -426,6 +461,7 @@ static void io_opaque_rx_object_put(struct io_opaque_rx *d,
 	object->length = 0;
 	object->nr = 0;
 	object->published = false;
+	object->has_writable = false;
 	d->live--;
 	if (object->generation == U32_MAX) {
 		INIT_LIST_HEAD(&object->link);
@@ -439,10 +475,11 @@ static void io_opaque_rx_seal(struct io_opaque_rx *d, struct io_opaque_rx_object
 {
 	struct io_opaque_rx_extent *extent;
 
-	if (!d->store->maio)
+	if (likely(!object->has_writable))
 		return;
 	list_for_each_entry(extent, &object->extents, link)
 		extent->root->writable = false;
+	object->has_writable = false;
 }
 
 /* Top up only a builder's deficit before its first byte. Unused physical
@@ -494,11 +531,13 @@ static int io_opaque_rx_begin(struct io_opaque_rx_cmd *cmd)
 	u32 roots = io_opaque_rx_root_budget(cmd->op.length);
 	int ret;
 
+	if (unlikely(d->error))
+		return d->error;
 	if (!cmd->builder && cmd->op.offset + cmd->op.progress > U64_MAX - cmd->op.length)
 		return -EOVERFLOW;
-	if (io_opaque_rx_head(d))
-		return d->error;
-	if (!cmd->record_reserved) {
+	if (unlikely(!cmd->record_reserved)) {
+		if (io_opaque_rx_head(d))
+			return d->error;
 		if (d->tail - d->head + d->record_reservations == d->config.ring_entries) {
 			io_opaque_rx_park(cmd, IORING_OPAQUE_RX_RESULT_RING, 1);
 			return -EAGAIN;
@@ -509,37 +548,42 @@ static int io_opaque_rx_begin(struct io_opaque_rx_cmd *cmd)
 		d->record_reservations++;
 	}
 	if (cmd->builder) {
-		io_opaque_rx_resume(cmd);
+		if (unlikely(cmd->park))
+			io_opaque_rx_resume(cmd);
 		return 0;
 	}
-	if (d->live >= min(d->config.max_live, cmd->config.max_live)) {
+	if (unlikely(d->live >= min(d->config.max_live, cmd->config.max_live))) {
 		io_opaque_rx_park(cmd, IORING_OPAQUE_RX_LIVE_LIMIT, 1);
 		return -EAGAIN;
 	}
-	if (d->roots_free - d->roots_reserved < roots) {
+	if (unlikely(d->roots_free - d->roots_reserved < roots)) {
 		io_opaque_rx_park(cmd, IORING_OPAQUE_RX_STORE_BYTES, (u64)roots * PAGE_SIZE);
 		return -EAGAIN;
 	}
-	if (d->extents_free - d->extents_reserved < roots + 1) {
+	if (unlikely(d->extents_free - d->extents_reserved < roots + 1)) {
 		io_opaque_rx_park(cmd, IORING_OPAQUE_RX_METADATA, roots + 1);
 		return -EAGAIN;
 	}
-	if (list_empty(&d->free_objects))
+	if (unlikely(list_empty(&d->free_objects)))
 		return d->retired_objects == d->config.max_live ? -EOVERFLOW : -EIO;
-	ret = io_opaque_rx_copy_reserve(cmd, roots);
-	if (ret)
-		return ret;
+	if (unlikely(d->store->maio && cmd->copies_reserved < roots)) {
+		ret = io_opaque_rx_copy_reserve(cmd, roots);
+		if (ret)
+			return ret;
+	}
 	object = list_first_entry(&d->free_objects, struct io_opaque_rx_object, link);
 	list_del_init(&object->link);
 	object->generation++;
-	d->ctx->opaque_rx_ids->epoch = max(d->ctx->opaque_rx_ids->epoch, object->generation);
+	if (unlikely(object->generation > d->ctx->opaque_rx_ids->epoch))
+		d->ctx->opaque_rx_ids->epoch = object->generation;
 	cmd->builder = object;
 	cmd->roots_reserved = roots;
 	cmd->extents_reserved = roots + 1;
 	d->roots_reserved += roots;
 	d->extents_reserved += roots + 1;
 	d->live++;
-	io_opaque_rx_resume(cmd);
+	if (unlikely(cmd->park))
+		io_opaque_rx_resume(cmd);
 	return 0;
 }
 
@@ -713,16 +757,33 @@ static int io_opaque_rx_append_ref(struct io_opaque_rx_cmd *cmd, struct page *pa
 	object = cmd->builder;
 	bytes = min(length, cmd->op.length - object->length);
 	bytes = min(bytes, PAGE_SIZE - offset_in_page(offset));
-	if (!bytes)
+	if (unlikely(!bytes))
 		return -EINVAL;
 	suffix = cmd->op.length - object->length - bytes;
+	/*
+	 * Fast path: matching the active direct root proves page is order-0
+	 * (installed direct roots passed folio_order == 0), skipping struct
+	 * page/folio metadata reads on 63/64 slices per 4 KiB page.
+	 */
+	if (likely(!copy)) {
+		struct io_opaque_rx_root *last = d->last_root;
+
+		if (likely(last && last->page == page && last->kind == kind &&
+			   last->refs < U32_MAX)) {
+			root = last;
+			reuse = true;
+		}
+	}
+	if (unlikely(!reuse)) {
 #if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG) || IS_ENABLED(CONFIG_IO_URING_OPAQUE_RX_COPY_DIAG)
-	if (folio_order(page_folio(page)))
-		cause = min(cause, (unsigned int)IORING_OPAQUE_RX_COPY_COMPOUND);
+		if (folio_order(page_folio(page)))
+			cause = min(cause, (unsigned int)IORING_OPAQUE_RX_COPY_COMPOUND);
 #endif
-	/* A compound source pin would exceed a single admitted page credit. */
-	copy |= folio_order(page_folio(page));
-	extent = list_last_entry_or_null(&object->extents, struct io_opaque_rx_extent, link);
+		/* A compound source pin would exceed a single admitted page credit. */
+		copy |= folio_order(page_folio(page));
+	}
+	extent = object->nr ?
+		list_last_entry(&object->extents, struct io_opaque_rx_extent, link) : NULL;
 	/* Hard unsafe/provenance reasons never become direct through coalescing.
 	 * Safe input pays (0 roots, 0 extents) or (0 roots, 1 extent) when possible,
 	 * before considering the ordinary (1 root, 1 extent) budget fallback.
@@ -733,19 +794,23 @@ static int io_opaque_rx_append_ref(struct io_opaque_rx_cmd *cmd, struct page *pa
 		zcrx_diag(zcrx_diag_ptr(d->store->maio), ROOT_COALESCE, 1);
 		goto done;
 	}
-	if (!copy) {
-		if (d->store->maio) {
-			slot = io_opaque_rx_root_slot(d, page, kind, &index);
-			if (!slot)
-				return -EIO;
-			root = *slot;
-			if ((root && root->refs == U32_MAX) ||
-			    (!root && kind == IO_OPAQUE_RX_MAIO_COPY))
-				return root ? -EOVERFLOW : -EIO;
-		} else {
-			root = d->last_root;
+	if (likely(!copy)) {
+		if (unlikely(!reuse)) {
+			if (d->store->maio) {
+				slot = io_opaque_rx_root_slot(d, page, kind, &index);
+				if (!slot)
+					return -EIO;
+				root = *slot;
+				if ((root && root->refs == U32_MAX) ||
+				    (!root && kind == IO_OPAQUE_RX_MAIO_COPY))
+					return root ? -EOVERFLOW : -EIO;
+				reuse = root && root->page == page && root->kind == kind &&
+					root->refs < U32_MAX;
+			} else {
+				root = NULL;
+				reuse = false;
+			}
 		}
-		reuse = root && root->page == page && root->kind == kind && root->refs < U32_MAX;
 		copy = !io_opaque_rx_direct_fits(cmd, suffix, !reuse, 1);
 #if IS_ENABLED(CONFIG_IO_URING_OPAQUE_RX_COPY_DIAG)
 		/* Attribute the actual post-coalesce/reuse decision, not the old
@@ -806,6 +871,7 @@ static int io_opaque_rx_append_ref(struct io_opaque_rx_cmd *cmd, struct page *pa
 			root->copy_index = index;
 			*slot = root;
 			root->writable = true;
+			object->has_writable = true;
 			zcrx_diag(zcrx_diag_ptr(d->store->maio), ROOT_COPY_GET, 1);
 		} else {
 			root->copy_index = d->copy_stack[--d->copy_free];
@@ -896,12 +962,29 @@ int io_opaque_rx_append(struct io_opaque_rx_cmd *cmd, struct page *page,
 			u32 offset, u32 length, bool pool, bool copy)
 #endif
 {
+	struct io_opaque_rx *d = cmd->op.store->rx;
 	struct io_zcrx_ifq *maio = cmd->op.store->maio;
 	enum io_opaque_rx_ref kind = pool ? IO_OPAQUE_RX_POOL : IO_OPAQUE_RX_PAGE;
 	u64 off;
 #if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG) || IS_ENABLED(CONFIG_IO_URING_OPAQUE_RX_COPY_DIAG)
 	bool fallback = false;
-	bool outside = maio && !io_zcrx_maio_page_off(maio, page, &off);
+	bool outside;
+#endif
+
+	if (maio) {
+		struct io_opaque_rx_root *last = d->last_root;
+
+		/* Fast path: same page as active direct root skips kmem binary search. */
+		if (likely(!copy && last && last->page == page &&
+			   last->refs < U32_MAX &&
+			   last->kind == (pool ? IO_OPAQUE_RX_MAIO_POOL :
+						 IO_OPAQUE_RX_MAIO_PAGE)))
+			return io_opaque_rx_append_ref(cmd, page, offset, length,
+						       last->kind, false
+						       RX_DIAG_ARGS(, cause, false));
+	}
+#if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG) || IS_ENABLED(CONFIG_IO_URING_OPAQUE_RX_COPY_DIAG)
+	outside = maio && !io_zcrx_maio_page_off(maio, page, &off);
 
 	/* Only a source pool reference authorizes borrowed pool inspection. */
 	if (outside) {
@@ -956,9 +1039,14 @@ int io_opaque_rx_publish(struct io_opaque_rx_cmd *cmd, u32 flags, int error)
 		return d->error = -EOVERFLOW;
 	d->mutating = true;
 	sequence = d->tail + 1;
-	record = d->shadow +
+	/*
+	 * Write directly into the unpublished ring slot (userspace cannot read
+	 * past ring->tail until the release store below), zeroing only the
+	 * record header rather than the entire record_stride + shadow copy.
+	 */
+	record = (void *)d->ring + sizeof(*d->ring) +
 		((sequence - 1) & (d->config.ring_entries - 1)) * d->config.record_stride;
-	memset(record, 0, d->config.record_stride);
+	memset(record, 0, sizeof(*record));
 	record->size = sizeof(*record) + cmd->nr_ready * sizeof(record->entries[0]);
 	record->flags = flags;
 	record->sequence = sequence;
@@ -977,6 +1065,7 @@ int io_opaque_rx_publish(struct io_opaque_rx_cmd *cmd, u32 flags, int error)
 		entry->handle = (u64)object->generation << 32 |
 				(d->object_base + (object - d->objects));
 		entry->length = object->length;
+		entry->__resv = 0;
 		total += object->length;
 		object->published = true;
 		list_del_init(&object->link);
@@ -990,17 +1079,14 @@ int io_opaque_rx_publish(struct io_opaque_rx_cmd *cmd, u32 flags, int error)
 	d->record_reservations--;
 	cmd->nr_ready = 0;
 	d->vectors++;
-	/* The ledger, not the CQ notification, transfers every handle reference. */
-	memcpy((void *)d->ring + sizeof(*d->ring) +
-	       ((sequence - 1) & (d->config.ring_entries - 1)) * d->config.record_stride,
-	       record, d->config.record_stride);
 	d->mutating = false;
 	/* Pairs with userspace's tail acquire before reading the immutable record. */
 	smp_store_release(&d->ring->tail, sequence);
 	return i;
 }
 
-static struct io_opaque_rx_object *io_opaque_rx_lookup(struct io_opaque_rx *d, u64 handle)
+static inline struct io_opaque_rx_object *
+io_opaque_rx_lookup(struct io_opaque_rx *d, u64 handle)
 {
 	u32 index = lower_32_bits(handle) - d->object_base;
 	struct io_opaque_rx_object *object;
@@ -1014,7 +1100,8 @@ static struct io_opaque_rx_object *io_opaque_rx_lookup(struct io_opaque_rx *d, u
 static int __io_opaque_rx_free(struct io_opaque_rx *d, const u64 *handles, u32 nr, u32 *bad)
 {
 	struct io_opaque_rx_object *objects[IORING_OPAQUE_RX_VEC_MAX];
-	u32 i, j;
+	u32 nr_maio = 0, nr_pp = 0, i;
+	u64 mark;
 
 	io_opaque_rx_owner(d);
 	*bad = 0;
@@ -1022,25 +1109,36 @@ static int __io_opaque_rx_free(struct io_opaque_rx *d, const u64 *handles, u32 n
 		return d->error ?: -ESHUTDOWN;
 	if (!nr || nr > IORING_OPAQUE_RX_VEC_MAX)
 		return -EINVAL;
-	/* Validate the whole immutable snapshot before the first detach. */
+	/* Validate the whole immutable snapshot in O(N) before the first detach. */
+	mark = ++d->free_seq;
 	for (i = 0; i < nr; i++) {
 		*bad = i;
 		if (!handles[i])
 			return -ESTALE;
-		for (j = 0; j < i; j++)
-			if (handles[i] == handles[j])
-				return -EINVAL;
 		if (lower_32_bits(handles[i]) - d->object_base >= d->config.max_live)
 			return -EXDEV;
 		objects[i] = io_opaque_rx_lookup(d, handles[i]);
 		if (!objects[i])
 			return -ESTALE;
+		if (unlikely(objects[i]->free_mark == mark))
+			return -EINVAL;
+		objects[i]->free_mark = mark;
 	}
 	/* Logical detach commits the entire batch before any physical page put. */
 	for (i = 0; i < nr; i++)
 		objects[i]->published = false;
 	for (i = 0; i < nr; i++)
-		io_opaque_rx_object_put(d, objects[i]);
+		io_opaque_rx_object_put_batch(d, objects[i], d->free_batch.maio, &nr_maio,
+					      ARRAY_SIZE(d->free_batch.maio), d->free_batch.pp,
+					      &nr_pp, ARRAY_SIZE(d->free_batch.pp));
+	if (nr_maio) {
+		zcrx_diag_migrate_begin(zcrx_diag_ptr(d->store->maio));
+		io_zcrx_maio_page_put_batch(d->store->maio, d->free_batch.maio,
+					    nr_maio);
+		zcrx_diag_migrate_end(zcrx_diag_ptr(d->store->maio));
+	}
+	if (nr_pp)
+		io_opaque_rx_pp_put_batch(d->free_batch.pp, nr_pp);
 	d->free_batches++;
 	d->freed_objects += nr;
 	return nr;
@@ -2126,19 +2224,6 @@ static int io_opaque_rx_layout(struct io_opaque_rx *d, struct sk_buff *skb,
 	*visits += skb_shinfo(skb)->nr_frags;
 	if (*visits > IO_OPAQUE_RX_LAYOUT_VISITS)
 		return -E2BIG;
-	if (IS_ENABLED(CONFIG_PAGE_POOL) && !d->store->maio &&
-	    static_branch_unlikely(&page_pool_mem_providers) &&
-	    skb->pp_recycle) {
-		u32 i;
-
-		/* Head-page return can reach the provider too, even when its bytes copy. */
-		if (skb->head_frag && skb->head &&
-		    __io_opaque_rx_maio_page(virt_to_head_page(skb->head)))
-			return -EOPNOTSUPP;
-		for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
-			if (__io_opaque_rx_maio_page(skb_frag_page(&skb_shinfo(skb)->frags[i])))
-				return -EOPNOTSUPP;
-	}
 	skb_walk_frags(skb, part) {
 		int ret;
 
@@ -2196,13 +2281,13 @@ static int io_opaque_rx_capture_skb(struct io_opaque_rx_cmd *cmd,
 		bool locked = skb_head_is_locked(skb);
 		bool pool = io_opaque_rx_head_pool(skb, page);
 
-		/* Scalar's unlocked-head criterion excludes slab and cloned heads.
-		 * Unsafe ancestry still forces a copy; a source-held skb pool unit is
-		 * required before inspecting any borrowed pool/provider metadata.
+		/* Residual MAIO pages left in a virtio RX ring after a prior MAIO
+		 * user exited are copied into the named store rather than retained.
 		 */
-		if (!layout_checked && !d->store->maio && pool &&
-		    io_opaque_rx_maio_page(skb, page))
-			return -EOPNOTSUPP;
+		if (!d->store->maio && pool && io_opaque_rx_maio_page(skb, page)) {
+			pool = false;
+			shared = true;
+		}
 		return io_opaque_rx_append_cause(cmd, page, offset_in_page(source),
 					      min(length, bytes - offset), pool, locked || shared
 					      RX_DIAG_ARGS(, locked ? IORING_OPAQUE_RX_COPY_LINEAR :
@@ -2212,6 +2297,8 @@ static int io_opaque_rx_capture_skb(struct io_opaque_rx_cmd *cmd,
 	offset -= bytes;
 	for (i = 0; i < skb_shinfo(skb)->nr_frags && length; i++) {
 		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+		struct page *cached_page = NULL;
+		bool cached_pool = false, cached_copy = shared;
 		u32 frag_off, take;
 
 		if (++d->visits > IO_OPAQUE_RX_VISITS)
@@ -2226,16 +2313,24 @@ static int io_opaque_rx_capture_skb(struct io_opaque_rx_cmd *cmd,
 		offset = 0;
 		while (take) {
 			struct page *page = skb_frag_page(frag) + (frag_off >> PAGE_SHIFT);
-			bool pool = IS_ENABLED(CONFIG_PAGE_POOL) && skb->pp_recycle &&
-				    page_pool_page_is_pp(compound_head(page));
 			int ret;
 
-			/* Named RX still forbids provider callbacks; mapped RX uses typed roots. */
-			if (!layout_checked && !d->store->maio &&
-			    io_opaque_rx_maio_page(skb, page))
-				return done ?: -EOPNOTSUPP;
+			if (page != cached_page) {
+				bool pool = IS_ENABLED(CONFIG_PAGE_POOL) && skb->pp_recycle &&
+					    page_pool_page_is_pp(compound_head(page));
+
+				if (unlikely(!d->store->maio && pool &&
+					     io_opaque_rx_maio_page(skb, page))) {
+					cached_pool = false;
+					cached_copy = true;
+				} else {
+					cached_pool = pool;
+					cached_copy = shared;
+				}
+				cached_page = page;
+			}
 			ret = io_opaque_rx_append(cmd, page, offset_in_page(frag_off),
-						  take, pool, shared);
+						  take, cached_pool, cached_copy);
 			if (ret < 0)
 				return done ?: ret;
 			done += ret;

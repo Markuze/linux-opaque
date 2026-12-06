@@ -166,6 +166,15 @@ struct io_opaque_send_inline {
 	u32 msg_flags;
 };
 
+struct io_opaque_cmd_inline {
+	struct file *file;
+	u64 handle;
+	u64 offset;
+	u32 store_id;
+	u32 length;
+	u16 cmd;
+};
+
 void io_opaque_req_pool_drop_cache(struct io_ring_ctx *ctx)
 {
 	struct io_opaque_req_pool *pool = ctx->opaque_reqs;
@@ -2409,6 +2418,7 @@ static void io_opaque_data_build_tx_cache(struct io_opaque_store *store,
 	data->tx_inline_uarg.data = data;
 	data->tx_nr_frags = 0;
 	data->tx_order0_pages = 0;
+	data->tx_cache_built = true;
 
 	if (!data->extent_indexed || !data->nr)
 		return;
@@ -2504,7 +2514,6 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 			data->maio_pooled = data->nr && maio_pooled;
 			data->pp_pooled = data->nr && pp_pooled;
 			data->chain_validated = true;
-			io_opaque_data_build_tx_cache(store, data);
 			return 0;
 		}
 		struct io_opaque_extent *next, *prev = NULL;
@@ -2568,7 +2577,6 @@ int io_opaque_vector(struct io_opaque_store *store, struct io_opaque_data *data,
 		data->mapped = nr && mapped;
 		data->maio_pooled = nr && maio_pooled;
 		data->pp_pooled = nr && pp_pooled;
-		io_opaque_data_build_tx_cache(store, data);
 		return 0;
 	}
 	data->charge = 0;
@@ -2880,12 +2888,291 @@ static struct io_opaque_data *io_opaque_detach(struct io_opaque_store *store,
  * memory for the next, is -ENOMEM.
  */
 
+static int io_opaque_slot_cache_init(struct io_opaque_store *store)
+{
+	int cpu;
+
+	store->slot_cache = alloc_percpu_gfp(struct io_opaque_slot_cache,
+					     IO_OPAQUE_SETUP_GFP_AT(IO_OPAQUE_SETUP_PERCPU,
+								    IO_OPAQUE_SETUP_GFP) |
+					     __GFP_ZERO);
+	if (!store->slot_cache)
+		return -ENOMEM;
+	for_each_possible_cpu(cpu)
+		spin_lock_init(&per_cpu_ptr(store->slot_cache, cpu)->lock);
+	return 0;
+}
+
+static void io_opaque_slot_cache_drain_all(struct io_opaque_store *store)
+{
+	int cpu;
+
+	if (!store->slot_cache)
+		return;
+	for_each_possible_cpu(cpu) {
+		struct io_opaque_slot_cache *cache = per_cpu_ptr(store->slot_cache, cpu);
+		u32 i;
+
+		spin_lock(&cache->lock);
+		if (cache->count || cache->nr_objects_delta) {
+			spin_lock(&store->tables);
+			store->nr_objects += cache->nr_objects_delta;
+			cache->nr_objects_delta = 0;
+			for (i = 0; i < cache->count; i++) {
+				u32 idx = cache->slots[i];
+				struct io_opaque_slot *slot = io_opaque_slot_at(store, idx);
+
+				if (slot)
+					io_opaque_release_slot(store->objects, idx,
+							       slot->generation);
+			}
+			cache->count = 0;
+			spin_unlock(&store->tables);
+		}
+		spin_unlock(&cache->lock);
+	}
+}
+
+static void io_opaque_slot_cache_push_batch(struct io_opaque_store *store,
+					    const u32 *batch, u32 nr)
+{
+	struct io_opaque_slot_cache *cache;
+	u32 fit, rem, i;
+
+	cache = get_cpu_ptr(store->slot_cache);
+	if (!atomic_read(&store->ever_shared)) {
+		fit = min_t(u32, nr, IO_OPAQUE_SLOT_CACHE_MAX - cache->count);
+		if (fit) {
+			memcpy(&cache->slots[cache->count], batch, fit * sizeof(batch[0]));
+			cache->count += fit;
+		}
+		put_cpu_ptr(store->slot_cache);
+	} else {
+		spin_lock(&cache->lock);
+		fit = min_t(u32, nr, IO_OPAQUE_SLOT_CACHE_MAX - cache->count);
+		if (fit) {
+			memcpy(&cache->slots[cache->count], batch, fit * sizeof(batch[0]));
+			cache->count += fit;
+		}
+		spin_unlock(&cache->lock);
+		put_cpu_ptr(store->slot_cache);
+	}
+	rem = nr - fit;
+	if (unlikely(rem)) {
+		spin_lock(&store->tables);
+		for (i = fit; i < nr; i++) {
+			struct io_opaque_slot *slot = io_opaque_slot_at(store, batch[i]);
+
+			if (slot)
+				io_opaque_release_slot(store->objects, batch[i],
+						       slot->generation);
+		}
+		spin_unlock(&store->tables);
+	}
+}
+
+static void io_opaque_slot_cache_put(struct io_opaque_store *store,
+				     u32 index, bool dec_delta)
+{
+	struct io_opaque_slot_cache *cache;
+	u32 spill[IO_OPAQUE_SLOT_CACHE_BATCH];
+	u32 nr_spill = 0;
+	s32 delta = 0;
+
+	cache = get_cpu_ptr(store->slot_cache);
+	if (!atomic_read(&store->ever_shared)) {
+		if (dec_delta)
+			cache->nr_objects_delta--;
+		if (likely(cache->count < IO_OPAQUE_SLOT_CACHE_MAX)) {
+			cache->slots[cache->count++] = index;
+			put_cpu_ptr(store->slot_cache);
+			return;
+		}
+		nr_spill = IO_OPAQUE_SLOT_CACHE_BATCH;
+		cache->count -= nr_spill;
+		memcpy(spill, &cache->slots[cache->count], nr_spill * sizeof(spill[0]));
+		cache->slots[cache->count++] = index;
+		delta = cache->nr_objects_delta;
+		cache->nr_objects_delta = 0;
+		put_cpu_ptr(store->slot_cache);
+	} else {
+		spin_lock(&cache->lock);
+		if (likely(cache->count < IO_OPAQUE_SLOT_CACHE_MAX)) {
+			cache->slots[cache->count++] = index;
+			spin_unlock(&cache->lock);
+			put_cpu_ptr(store->slot_cache);
+			return;
+		}
+		nr_spill = IO_OPAQUE_SLOT_CACHE_BATCH;
+		cache->count -= nr_spill;
+		memcpy(spill, &cache->slots[cache->count], nr_spill * sizeof(spill[0]));
+		cache->slots[cache->count++] = index;
+		spin_unlock(&cache->lock);
+		put_cpu_ptr(store->slot_cache);
+	}
+
+	if (nr_spill || delta) {
+		u32 i;
+
+		spin_lock(&store->tables);
+		store->nr_objects += delta;
+		for (i = 0; i < nr_spill; i++) {
+			struct io_opaque_slot *slot = io_opaque_slot_at(store, spill[i]);
+
+			if (slot)
+				io_opaque_release_slot(store->objects, spill[i],
+						       slot->generation);
+		}
+		spin_unlock(&store->tables);
+	}
+}
+
+static int io_opaque_free_handle(struct io_opaque_store *store, u64 handle)
+{
+	struct io_opaque_data *data = NULL;
+	struct io_opaque_slot *slot;
+
+	if (likely(store->slot_cache &&
+		   !atomic_read(&store->ever_shared) &&
+		   !atomic_read(&store->bg_writers) &&
+		   !(READ_ONCE(store->policy.flags) & IORING_OPAQUE_POLICY_F_AUTO_COMPACT))) {
+		if (unlikely(!handle))
+			return -ESTALE;
+		slot = io_opaque_slot_at(store, io_opaque_index(handle));
+		if (unlikely(!slot ||
+			     READ_ONCE(slot->generation) != handle >> IO_OPAQUE_INDEX_BITS))
+			return -ESTALE;
+		data = READ_ONCE(slot->data);
+		if (unlikely(!data))
+			return -ESTALE;
+		if (likely(!slot->compacting && list_empty(&slot->candidate) &&
+			   slot->generation < IO_OPAQUE_GENERATION_MAX)) {
+			WRITE_ONCE(slot->data, NULL);
+			io_opaque_slot_cache_put(store, slot->index, true);
+			io_opaque_data_put(store, data);
+			return 0;
+		}
+	}
+
+	if (store->slot_cache) {
+		u32 cached_idx = U32_MAX;
+
+		spin_lock(&store->tables);
+		slot = io_opaque_lookup_inline(store, handle);
+		if (slot) {
+			data = io_opaque_slot_data(store, slot);
+			if (data) {
+				WRITE_ONCE(slot->data, NULL);
+				store->nr_objects--;
+				slot->compacting = false;
+				list_del_init(&slot->candidate);
+				if (slot->generation < IO_OPAQUE_GENERATION_MAX)
+					cached_idx = slot->index;
+			}
+		}
+		spin_unlock(&store->tables);
+		if (!data)
+			return -ESTALE;
+		if (cached_idx != U32_MAX)
+			io_opaque_slot_cache_put(store, cached_idx, false);
+		io_opaque_data_put(store, data);
+		return 0;
+	}
+
+	spin_lock(&store->tables);
+	data = io_opaque_detach(store, io_opaque_lookup_inline(store, handle));
+	spin_unlock(&store->tables);
+	if (!data)
+		return -ESTALE;
+	io_opaque_data_put(store, data);
+	return 0;
+}
+
+static int io_opaque_slot_pop_cached(struct io_opaque_store *store, u32 *out_index)
+{
+	struct io_opaque_slot_cache *cache;
+	struct io_opaque_slot *slot;
+	u32 index;
+	bool got = false;
+
+	cache = get_cpu_ptr(store->slot_cache);
+	if (!atomic_read(&store->ever_shared)) {
+		if (likely(cache->count)) {
+			index = cache->slots[--cache->count];
+			got = true;
+		}
+	} else {
+		spin_lock(&cache->lock);
+		if (likely(cache->count)) {
+			index = cache->slots[--cache->count];
+			got = true;
+		}
+		spin_unlock(&cache->lock);
+	}
+	put_cpu_ptr(store->slot_cache);
+
+	if (unlikely(!got)) {
+		u32 batch[IO_OPAQUE_SLOT_CACHE_BATCH];
+		u32 nr = 0;
+		bool drained = false;
+
+		for (;;) {
+			spin_lock(&store->tables);
+			if (unlikely(store->dead)) {
+				spin_unlock(&store->tables);
+				return -ESHUTDOWN;
+			}
+			while (nr < IO_OPAQUE_SLOT_CACHE_BATCH) {
+				u32 idx;
+
+				if (!io_opaque_find_slot(store, store->objects,
+							 &store->object_cursor, &idx))
+					break;
+				slot = io_opaque_slot_at(store, idx);
+				io_opaque_use_slot(store->objects, idx);
+				if (slot->generation != IO_OPAQUE_GENERATION_MAX)
+					batch[nr++] = idx;
+			}
+			spin_unlock(&store->tables);
+			if (nr)
+				break;
+			if (drained)
+				return -ENOMEM;
+			io_opaque_slot_cache_drain_all(store);
+			drained = true;
+		}
+		index = batch[--nr];
+		if (nr)
+			io_opaque_slot_cache_push_batch(store, batch, nr);
+	}
+	*out_index = index;
+	return 0;
+}
+
 /* Reserve a slot for a new handle, or fail immediately when the fixed table is full. */
 int io_opaque_slot_reserve(struct io_opaque_req *op)
 {
 	struct io_opaque_store *store = op->store;
 	struct io_opaque_slot *slot;
 	u32 index;
+	int ret;
+
+	if (likely(store->slot_cache && !READ_ONCE(store->dead))) {
+		ret = io_opaque_slot_pop_cached(store, &index);
+		if (unlikely(ret))
+			return ret;
+
+		slot = io_opaque_slot_at(store, index);
+		slot->reserved = true;
+		WRITE_ONCE(slot->generation, slot->generation + 1);
+		if (op->data)
+			op->data->forward_only =
+				io_opaque_memory_mode(store) == IORING_OPAQUE_MEMORY_LOWMEM;
+		op->slot = index;
+		op->handle = io_opaque_handle(index, slot->generation);
+		op->slot_reserved = true;
+		return 0;
+	}
 
 	spin_lock(&store->tables);
 	for (;;) {
@@ -2903,7 +3190,7 @@ int io_opaque_slot_reserve(struct io_opaque_req *op)
 			break;
 	}
 	slot->reserved = true;
-	slot->generation++;
+	WRITE_ONCE(slot->generation, slot->generation + 1);
 	if (op->data)
 		op->data->forward_only =
 			io_opaque_memory_mode(store) == IORING_OPAQUE_MEMORY_LOWMEM;
@@ -3540,6 +3827,8 @@ struct io_opaque_store *io_opaque_alloc(struct io_ring_ctx *ctx,
 		ret = io_opaque_tables_init_fixed(store, max_t(u32, 16, version_pages),
 					 max_t(u32, 1024, version_pages));
 	if (!ret)
+		ret = io_opaque_slot_cache_init(store);
+	if (!ret)
 		ret = io_opaque_versions_init(store, head_count);
 	if (!ret)
 		ret = io_opaque_chunks_init(store, chunk_count);
@@ -3667,6 +3956,7 @@ void io_opaque_stop(struct io_opaque_store *store)
 	flush_delayed_work(&store->compact_work);
 	/* A running batch may have requeued its remaining copies just as dead was set. */
 	flush_delayed_work(&store->compact_work);
+	io_opaque_slot_cache_drain_all(store);
 	/* Retirement refuses units once dead is visible under the cache lock. */
 	io_opaque_unit_drain(store);
 	cancel_delayed_work_sync(&store->retry_work);
@@ -3773,6 +4063,8 @@ void io_opaque_free(struct io_opaque_store *store)
 		mmdrop(store->mm);
 	free_uid(store->user);
 	io_opaque_tables_free(store);
+	free_percpu(store->slot_cache);
+	store->slot_cache = NULL;
 	io_opaque_versions_free(store);
 	io_opaque_handoffs_free(store);
 	io_opaque_chunks_free(store);
@@ -3781,6 +4073,8 @@ void io_opaque_free(struct io_opaque_store *store)
 
 void io_opaque_get(struct io_opaque_store *store)
 {
+	if (!atomic_xchg(&store->ever_shared, 1))
+		io_opaque_slot_cache_drain_all(store);
 	refcount_inc(&store->refs);
 	refcount_inc(&store->users);
 }
@@ -3853,7 +4147,13 @@ struct io_opaque_req *io_opaque_req_alloc(struct io_kiocb *req,
 	op->op = U16_MAX;
 	op->req = req;
 	op->store = store;
-	op->registration = io_opaque_registration_get(req->ctx, id);
+	{
+		struct io_opaque_registration *reg = io_opaque_reg_peek(req->ctx, id);
+
+		if (reg)
+			refcount_inc(&reg->refs);
+		op->registration = reg;
+	}
 	op->retry_at = jiffies;
 	INIT_LIST_HEAD(&op->wait);
 	INIT_LIST_HEAD(&op->cancel);
@@ -6589,7 +6889,39 @@ int io_opaque_publish_locked(struct io_opaque_req *op, u64 *object_flags)
 
 static int io_opaque_publish(struct io_opaque_req *op, u64 *object_flags)
 {
-	guard(spinlock)(&op->store->tables);
+	struct io_opaque_store *store = op->store;
+
+	if (likely(store->slot_cache &&
+		   !atomic_read(&store->ever_shared) &&
+		   !READ_ONCE(store->dead) &&
+		   !READ_ONCE(op->canceled) &&
+		   !atomic_read(&store->bg_writers) &&
+		   !(READ_ONCE(store->policy.flags) & IORING_OPAQUE_POLICY_F_AUTO_COMPACT))) {
+		struct io_opaque_slot *slot = io_opaque_slot_at(store, op->slot);
+		struct io_opaque_data *data = op->data;
+
+		if (likely(slot && slot->reserved &&
+			   slot->generation == op->handle >> IO_OPAQUE_INDEX_BITS)) {
+			struct io_opaque_slot_cache *cache;
+
+			if (data->forward_only)
+				*object_flags = IORING_OPAQUE_OBJECT_F_FORWARD_ONLY;
+			if (data->mapped)
+				*object_flags |= IORING_OPAQUE_OBJECT_F_MAPPED;
+			op->data = NULL;
+			slot->reserved = false;
+			op->slot_reserved = false;
+			slot->born = jiffies;
+			slot->retry = jiffies;
+			/* Publish version after generation and metadata writes. */
+			smp_store_release(&slot->data, data);
+			cache = get_cpu_ptr(store->slot_cache);
+			cache->nr_objects_delta++;
+			put_cpu_ptr(store->slot_cache);
+			return op->length;
+		}
+	}
+	guard(spinlock)(&store->tables);
 	return io_opaque_publish_locked(op, object_flags);
 }
 
@@ -6798,7 +7130,8 @@ int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 {
 	u32 id = READ_ONCE(sqe->opaque_store_id);
 	u32 rw_flags = READ_ONCE(sqe->rw_flags);
-	struct io_opaque_store *store = io_opaque_get_store(req, id);
+	struct io_opaque_registration *reg = io_opaque_reg_peek(req->ctx, id);
+	struct io_opaque_store *store = reg ? reg->store : io_opaque_get_store(req, id);
 	struct io_opaque_req *op;
 	u64 end;
 	u16 cmd = READ_ONCE(sqe->ioprio);
@@ -6826,6 +7159,45 @@ int io_opaque_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 		return -EINVAL;
 	if (rw_flags && (store->maio || !store->fixed_tables))
 		return -EOPNOTSUPP;
+	if (likely(cmd == IORING_OPAQUE_FREE && reg)) {
+		struct io_opaque_cmd_inline *ic;
+
+		if (unlikely(READ_ONCE(sqe->off) || READ_ONCE(sqe->len) ||
+			     READ_ONCE(sqe->addr3)))
+			return -EINVAL;
+		if (unlikely(READ_ONCE(store->dead)))
+			return -ESHUTDOWN;
+		BUILD_BUG_ON(sizeof(*ic) > sizeof(req->cmd));
+		ic = io_kiocb_to_cmd(req, struct io_opaque_cmd_inline);
+		ic->handle = READ_ONCE(sqe->addr);
+		ic->store_id = id;
+		ic->cmd = IORING_OPAQUE_FREE;
+		return 0;
+	}
+	if (likely(cmd == IORING_OPAQUE_RECV_OBJECT && reg && !rw_flags &&
+		   store->chunk_pool && store->slot_cache)) {
+		struct io_opaque_cmd_inline *ic;
+		u64 offset = READ_ONCE(sqe->off);
+		u32 length = READ_ONCE(sqe->len);
+
+		if (unlikely(check_add_overflow(offset, (u64)length, &end)))
+			return -EOVERFLOW;
+		if (unlikely(!length || length > INT_MAX || READ_ONCE(sqe->addr3)))
+			return -EINVAL;
+		if (unlikely(length > store->config.max_object_size ||
+			     length > io_opaque_rx_limit(store)))
+			return -EMSGSIZE;
+		if (unlikely(READ_ONCE(store->dead)))
+			return -ESHUTDOWN;
+		BUILD_BUG_ON(sizeof(*ic) > sizeof(req->cmd));
+		ic = io_kiocb_to_cmd(req, struct io_opaque_cmd_inline);
+		ic->handle = READ_ONCE(sqe->addr);
+		ic->offset = offset;
+		ic->store_id = id;
+		ic->length = length;
+		ic->cmd = IORING_OPAQUE_RECV_OBJECT;
+		return 0;
+	}
 	op = io_opaque_req_alloc(req, store, id, cmd);
 	if (IS_ERR(op))
 		return PTR_ERR(op);
@@ -6916,16 +7288,31 @@ static int io_opaque_resolve(struct io_opaque_req *op)
 	if (io_opaque_stream_op(cmd)) {
 		struct io_opaque_stream_slot *sslot = NULL;
 
-		guard(spinlock)(&store->tables);
-		if (op->handle)
-			sslot = io_opaque_stream_slot_at(store, io_opaque_index(op->handle));
-		if (!sslot || sslot->generation != op->handle >> IO_OPAQUE_INDEX_BITS ||
-		    !sslot->stream) {
-			ret = -ESTALE;
+		if (likely(!atomic_read(&store->ever_shared))) {
+			if (op->handle)
+				sslot = io_opaque_stream_slot_at(store,
+								 io_opaque_index(op->handle));
+			if (!sslot || sslot->generation != op->handle >> IO_OPAQUE_INDEX_BITS ||
+			    !sslot->stream) {
+				ret = -ESTALE;
+			} else {
+				op->stream = sslot->stream;
+				refcount_inc(&op->stream->refs);
+				op->req->file = get_file(op->stream->file);
+			}
 		} else {
-			op->stream = sslot->stream;
-			refcount_inc(&op->stream->refs);
-			op->req->file = get_file(op->stream->file);
+			guard(spinlock)(&store->tables);
+			if (op->handle)
+				sslot = io_opaque_stream_slot_at(store,
+								 io_opaque_index(op->handle));
+			if (!sslot || sslot->generation != op->handle >> IO_OPAQUE_INDEX_BITS ||
+			    !sslot->stream) {
+				ret = -ESTALE;
+			} else {
+				op->stream = sslot->stream;
+				refcount_inc(&op->stream->refs);
+				op->req->file = get_file(op->stream->file);
+			}
 		}
 	} else if (cmd == IORING_OPAQUE_READ_OBJECT || cmd == IORING_OPAQUE_OBJECT_STAT ||
 		   cmd == IORING_OPAQUE_OBJECT_EXTENTS) {
@@ -7140,6 +7527,24 @@ static int io_opaque_stat(struct io_opaque_req *op)
 		return -EINVAL;
 	/* Framing in the reply reserve is charged outside bytes. */
 	stat.backing_bytes += atomic64_read(&store->reserve_framing);
+	if (store->slot_cache) {
+		int cpu;
+
+		for_each_possible_cpu(cpu) {
+			struct io_opaque_slot_cache *cache = per_cpu_ptr(store->slot_cache, cpu);
+
+			if (!READ_ONCE(cache->nr_objects_delta))
+				continue;
+			spin_lock(&cache->lock);
+			if (cache->nr_objects_delta) {
+				spin_lock(&store->tables);
+				store->nr_objects += cache->nr_objects_delta;
+				cache->nr_objects_delta = 0;
+				spin_unlock(&store->tables);
+			}
+			spin_unlock(&cache->lock);
+		}
+	}
 	spin_lock(&store->tables);
 	stat.objects = store->nr_objects;
 	stat.streams = store->nr_streams;
@@ -7217,8 +7622,10 @@ static int io_opaque_create_build(struct io_opaque_req *op)
 			cond_resched();
 		}
 		ret = io_opaque_vector(store, op->data, false, NULL);
-		if (!ret)
+		if (!ret) {
 			op->data->dense = true;
+			io_opaque_data_build_tx_cache(store, op->data);
+		}
 		goto out;
 	}
 	while (done < op->length) {
@@ -7289,8 +7696,10 @@ static int io_opaque_create_build(struct io_opaque_req *op)
 		cond_resched();
 	}
 	ret = io_opaque_vector(store, op->data, false, NULL);
-	if (!ret)
+	if (!ret) {
 		op->data->dense = true;
+		io_opaque_data_build_tx_cache(store, op->data);
+	}
 out:
 	set_active_memcg(old);
 	return ret;
@@ -7510,12 +7919,322 @@ unlock:
 	return IOU_COMPLETE;
 }
 
+static int io_opaque_free_inline_issue(struct io_kiocb *req, unsigned int issue_flags)
+{
+	struct io_opaque_cmd_inline *ic = io_kiocb_to_cmd(req, struct io_opaque_cmd_inline);
+	struct io_opaque_registration *reg;
+	struct io_opaque_store *store;
+	int ret;
+
+	io_ring_submit_lock(req->ctx, issue_flags);
+	reg = io_opaque_reg_peek(req->ctx, ic->store_id);
+	if (unlikely(!reg)) {
+		ret = -ENXIO;
+		goto out;
+	}
+	store = reg->store;
+	if (unlikely(READ_ONCE(store->dead))) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
+	ret = io_opaque_free_handle(store, ic->handle);
+out:
+	if (ret < 0)
+		req_set_fail(req);
+	io_req_set_res(req, ret, 0);
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return IOU_COMPLETE;
+}
+
+static struct io_opaque_req *
+io_opaque_recv_promote(struct io_kiocb *req, struct io_opaque_registration *reg,
+		       const struct io_opaque_cmd_inline *ic)
+{
+	struct io_opaque_req *op;
+
+	op = io_opaque_req_alloc(req, reg->store, ic->store_id,
+				 IORING_OPAQUE_RECV_OBJECT);
+	if (IS_ERR(op))
+		return op;
+	op->op = IORING_OPAQUE_RECV_OBJECT;
+	op->dense_recv = false;
+	INIT_LIST_HEAD(&op->read);
+	RB_CLEAR_NODE(&op->decision);
+	op->handle = ic->handle;
+	op->offset = ic->offset;
+	op->length = ic->length;
+	op->addr = NULL;
+	return op;
+}
+
+/*
+ * Synchronously slice [offset, offset + length) from the head of @stream into
+ * a newly published object when all bytes are already buffered and no decision
+ * or read is pending. Returns 1 on synchronous completion (caller completes
+ * @req with @handle_out/@flags_out), 0 to fall back to async promotion, or a
+ * negative errno on hard failure.
+ */
+static int io_opaque_recv_inline_take(struct io_opaque_store *store,
+				      struct io_opaque_registration *reg,
+				      struct io_opaque_stream *stream,
+				      u64 offset, u32 length,
+				      u64 *handle_out, u64 *flags_out)
+{
+	struct io_opaque_extent *first = io_opaque_stream_first(stream);
+	struct io_opaque_extent *tail_ext = NULL;
+	struct io_opaque_backing *prev_backing = NULL;
+	struct io_opaque_chunk *pool = store->chunk_pool;
+	struct io_opaque_data *data;
+	struct io_opaque_slot *slot;
+	struct io_opaque_slot_cache *cache;
+	bool contig = false, need_tail = false;
+	bool mapped = true, maio_pooled = true, pp_pooled = true;
+	u64 charge = 0, handle, object_flags = 0;
+	u32 slot_idx, done = 0;
+	int ret;
+
+	if (unlikely(!first || first->start != offset ||
+		     READ_ONCE(first->stream_owner) != stream ||
+		     !io_opaque_backing_in_pool(store, first->backing)))
+		return 0;
+
+	if (likely(first->length >= length)) {
+		contig = true;
+		need_tail = first->length > length;
+	} else {
+		struct io_opaque_extent *cur = first;
+		u64 pos = offset;
+		u64 end = offset + length;
+
+		while (cur && cur->start == pos && cur->length &&
+		       READ_ONCE(cur->stream_owner) == stream &&
+		       io_opaque_backing_in_pool(store, cur->backing)) {
+			u64 step = min_t(u64, end - pos, cur->length);
+
+			pos += step;
+			if (pos == end) {
+				contig = true;
+				need_tail = cur->start + cur->length > end;
+				break;
+			}
+			cur = io_opaque_stream_next(stream, cur);
+		}
+	}
+	if (unlikely(!contig))
+		return 0;
+
+	data = io_opaque_data_new_owned(store, reg);
+	if (unlikely(!data))
+		return -ENOMEM;
+	ret = io_opaque_slot_pop_cached(store, &slot_idx);
+	if (unlikely(ret)) {
+		io_opaque_data_put(store, data);
+		return ret;
+	}
+	if (need_tail) {
+		tail_ext = io_opaque_standalone_get(store, reg);
+		if (unlikely(!tail_ext)) {
+			io_opaque_slot_cache_put(store, slot_idx, false);
+			io_opaque_data_put(store, data);
+			return -ENOMEM;
+		}
+	}
+
+	data->extent_indexed = true;
+	data->chain_store = store;
+	data->first = IO_OPAQUE_CHAIN_END;
+	data->last = IO_OPAQUE_CHAIN_END;
+	while (done < length) {
+		struct io_opaque_extent *cur = io_opaque_stream_first(stream);
+		struct io_opaque_extent *ext;
+		enum io_opaque_ref kind;
+		u32 rem = length - done;
+		u32 ext_idx;
+
+		if (cur->length <= rem) {
+			u32 next_idx = cur->next;
+
+			stream->first = next_idx;
+			if (next_idx != IO_OPAQUE_CHAIN_END)
+				io_opaque_stream_at(stream, next_idx)->prev = IO_OPAQUE_CHAIN_END;
+			else
+				stream->last = IO_OPAQUE_CHAIN_END;
+			WRITE_ONCE(cur->stream_owner, NULL);
+			stream->owned--;
+			INIT_LIST_HEAD(&cur->list);
+			cur->start = done;
+			ext = cur;
+			done += cur->length;
+		} else {
+			percpu_counter_inc(&store->extents);
+			tail_ext->backing = cur->backing;
+			tail_ext->start = done;
+			tail_ext->offset = cur->offset;
+			tail_ext->length = rem;
+			tail_ext->embedded = false;
+			tail_ext->pooled = true;
+			tail_ext->secondary = false;
+			INIT_LIST_HEAD(&tail_ext->list);
+			WRITE_ONCE(tail_ext->stream_owner, NULL);
+			io_opaque_backing_get(tail_ext->backing);
+			cur->start += rem;
+			cur->offset += rem;
+			cur->length -= rem;
+			ext = tail_ext;
+			done += rem;
+		}
+		ext_idx = container_of(ext, struct io_opaque_chunk, extent) - pool;
+		io_opaque_extent_owner(ext, data);
+		ext->next = IO_OPAQUE_CHAIN_END;
+		if (data->nr)
+			io_opaque_chain_at(data, data->last)->next = ext_idx;
+		else
+			data->first = ext_idx;
+		data->last = ext_idx;
+		data->nr++;
+		if (ext->backing != prev_backing) {
+			charge += ext->backing->charge;
+			data->chunks++;
+			prev_backing = ext->backing;
+		}
+		if (ext->secondary)
+			data->chunks++;
+		kind = io_opaque_backing_kind(ext->backing);
+		mapped &= ext->backing->area;
+		maio_pooled &= kind == IO_OPAQUE_REF_MAIO;
+		pp_pooled &= kind == IO_OPAQUE_REF_PP;
+	}
+	stream->undecided -= length;
+	data->length = length;
+	data->charge = charge;
+	data->mapped = mapped;
+	data->maio_pooled = maio_pooled;
+	data->pp_pooled = pp_pooled;
+	data->forward_only = io_opaque_memory_mode(store) == IORING_OPAQUE_MEMORY_LOWMEM;
+	data->chain_validated = true;
+
+	slot = io_opaque_slot_at(store, slot_idx);
+	slot->reserved = false;
+	WRITE_ONCE(slot->generation, slot->generation + 1);
+	handle = io_opaque_handle(slot_idx, slot->generation);
+	if (data->forward_only)
+		object_flags = IORING_OPAQUE_OBJECT_F_FORWARD_ONLY;
+	if (data->mapped)
+		object_flags |= IORING_OPAQUE_OBJECT_F_MAPPED;
+	slot->born = jiffies;
+	slot->retry = jiffies;
+	/* Publish version after generation and metadata writes. */
+	smp_store_release(&slot->data, data);
+	cache = get_cpu_ptr(store->slot_cache);
+	cache->nr_objects_delta++;
+	put_cpu_ptr(store->slot_cache);
+
+	io_opaque_hold_update(stream);
+	if (!stream->undecided ||
+	    (stream->collector && stream->collector->phase == IO_OPAQUE_BUDGET_POLL))
+		io_opaque_wake_stream(stream);
+	*handle_out = handle;
+	*flags_out = object_flags;
+	return 1;
+}
+
+static int io_opaque_recv_inline_issue(struct io_kiocb *req, unsigned int issue_flags)
+{
+	struct io_opaque_cmd_inline *ic = io_kiocb_to_cmd(req, struct io_opaque_cmd_inline);
+	struct io_opaque_registration *reg;
+	struct io_opaque_store *store;
+	struct io_opaque_req *op;
+	int ret;
+
+	io_ring_submit_lock(req->ctx, issue_flags);
+	reg = io_opaque_reg_peek(req->ctx, ic->store_id);
+	if (unlikely(!reg)) {
+		ret = -ENXIO;
+		goto fail_unlock;
+	}
+	store = reg->store;
+	if (unlikely(READ_ONCE(store->dead))) {
+		ret = -ESHUTDOWN;
+		goto fail_unlock;
+	}
+
+	if (likely(store->slot_cache && store->chunk_pool &&
+		   !atomic_read(&store->ever_shared) &&
+		   !atomic_read(&store->bg_writers) &&
+		   !(READ_ONCE(store->policy.flags) & IORING_OPAQUE_POLICY_F_AUTO_COMPACT) &&
+		   !static_branch_unlikely(&io_opaque_stream_debug_key))) {
+		struct io_opaque_stream_slot *sslot = NULL;
+		struct io_opaque_stream *stream;
+
+		if (ic->handle)
+			sslot = io_opaque_stream_slot_at(store, io_opaque_index(ic->handle));
+		if (unlikely(!sslot ||
+			     sslot->generation != ic->handle >> IO_OPAQUE_INDEX_BITS ||
+			     !sslot->stream)) {
+			ret = -ESTALE;
+			goto fail_unlock;
+		}
+		stream = sslot->stream;
+		if (unlikely(stream->datagram)) {
+			ret = -EOPNOTSUPP;
+			goto fail_unlock;
+		}
+
+		mutex_lock(&stream->lock);
+		if (likely(!stream->closed && !stream->corrupt &&
+			   RB_EMPTY_ROOT(&stream->decisions.rb_root) &&
+			   list_empty(&stream->reads) && !stream->recv_arm &&
+			   ic->offset + ic->length <= stream->next)) {
+			u64 handle = 0, object_flags = 0;
+
+			ret = io_opaque_recv_inline_take(store, reg, stream,
+							 ic->offset, ic->length,
+							 &handle, &object_flags);
+			mutex_unlock(&stream->lock);
+			if (likely(ret > 0)) {
+				io_req_set_res32(req, ic->length, 0, handle, object_flags);
+				io_ring_submit_unlock(req->ctx, issue_flags);
+				return IOU_COMPLETE;
+			}
+			if (ret < 0)
+				goto fail_unlock;
+		} else {
+			mutex_unlock(&stream->lock);
+		}
+	}
+
+	op = io_opaque_recv_promote(req, reg, ic);
+	if (IS_ERR(op)) {
+		ret = PTR_ERR(op);
+		goto fail_unlock;
+	}
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return io_opaque_issue(req, issue_flags);
+
+fail_unlock:
+	req_set_fail(req);
+	io_req_set_res(req, ret, 0);
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return IOU_COMPLETE;
+}
+
 int io_opaque_issue(struct io_kiocb *req, unsigned int issue_flags)
 {
-	struct io_opaque_req *op = req->async_data;
-	struct io_opaque_store *store = op->store;
+	struct io_opaque_req *op;
+	struct io_opaque_store *store;
 	u64 needed = 0;
 	int ret;
+
+	if (likely(!(req->flags & REQ_F_ASYNC_DATA))) {
+		struct io_opaque_cmd_inline *ic =
+			io_kiocb_to_cmd(req, struct io_opaque_cmd_inline);
+
+		if (ic->cmd == IORING_OPAQUE_FREE)
+			return io_opaque_free_inline_issue(req, issue_flags);
+		return io_opaque_recv_inline_issue(req, issue_flags);
+	}
+	op = req->async_data;
+	store = op->store;
 
 	if (store->rx)
 		return io_opaque_rx_issue(req, issue_flags);
@@ -7550,16 +8269,7 @@ int io_opaque_issue(struct io_kiocb *req, unsigned int issue_flags)
 		}
 		break;
 	case IORING_OPAQUE_FREE:
-		spin_lock(&store->tables);
-		{
-			struct io_opaque_data *data = io_opaque_detach(store,
-						io_opaque_lookup(store, op->handle));
-
-			ret = data ? 0 : -ESTALE;
-			spin_unlock(&store->tables);
-			if (data)
-				io_opaque_data_put(store, data);
-		}
+		ret = io_opaque_free_handle(store, op->handle);
 		break;
 	case IORING_OPAQUE_STAT:
 		ret = io_opaque_stat(op);
@@ -7753,7 +8463,7 @@ void io_opaque_create_release(struct io_opaque_req *op)
 
 void io_opaque_cleanup(struct io_kiocb *req)
 {
-	struct io_opaque_req *op = req->async_data;
+	struct io_opaque_req *op = req_has_async_data(req) ? req->async_data : NULL;
 	struct io_opaque_store *store;
 	bool close = false;
 
@@ -11716,6 +12426,8 @@ static int io_opaque_send_inline_issue(struct io_kiocb *req, unsigned int issue_
 			ret = -EIO;
 			goto fail_unlock;
 		}
+		if (unlikely(!data->tx_cache_built))
+			io_opaque_data_build_tx_cache(store, data);
 		can_copy = copy_max && cmd->length <= copy_max &&
 			   data->tx_nr_frags == 1 &&
 			   !PageHighMem(data->tx_frags[0].bv_page);
@@ -11929,6 +12641,8 @@ int io_opaque_send(struct io_kiocb *req, unsigned int issue_flags)
 			ret = -EIO;
 			goto finish;
 		}
+		if (unlikely(!data->tx_cache_built))
+			io_opaque_data_build_tx_cache(store, data);
 		can_copy = copy_max && op->length <= copy_max &&
 			   data->tx_nr_frags == 1 &&
 			   !PageHighMem(data->tx_frags[0].bv_page);
@@ -12128,6 +12842,12 @@ again:
 		mub.exhausted = false;
 		mub.alloc_fail = false;
 		mub.direct_data = false;
+		if (!is_last && !is_vec && !op->prefix_length && !op->suffix_length &&
+		    mub.pool && op->data &&
+		    unlikely(!op->data->tx_cache_built) &&
+		    refcount_read(&op->store->users) == 1 &&
+		    !atomic_read(&op->store->bg_writers))
+			io_opaque_data_build_tx_cache(op->store, op->data);
 		if (!is_last && !is_vec && !op->prefix_length && !op->suffix_length &&
 		    mub.pool && op->data && op->data->tx_nr_frags > 0 &&
 		    !((op->data->tx_inline_uarg.uarg.flags ^ mub.uarg.flags) &
