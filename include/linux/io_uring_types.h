@@ -333,6 +333,7 @@ enum {
 struct iou_ctx {};
 
 struct io_opaque_req_pool;
+struct io_zcrx_udp;
 
 struct io_ring_ctx {
 	/* const or read-mostly hot data */
@@ -504,6 +505,8 @@ struct io_ring_ctx {
 	struct xarray			zcrx_ctxs;
 	/* Stores optional per-importer private zcrx refill rings */
 	struct xarray			zcrx_rqs;
+	/* Reusable UDP datagram ZCRX staging buffer, protected by uring_lock. */
+	struct io_zcrx_udp		*zcrx_udp_scratch;
 #ifdef CONFIG_IO_URING_OPAQUE_OBJ
 	struct xarray			opaque_stores;
 	/* Same IDs, setup-owned magazine contexts; protected by uring_lock. */

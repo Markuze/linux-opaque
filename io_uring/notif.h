@@ -19,6 +19,7 @@ struct io_notif_data {
 	struct io_notif_data	*head;
 
 	unsigned		account_pages;
+	int			maio_managed_cpu;
 	bool			zc_report;
 	bool			zc_used;
 	bool			zc_copied;

@@ -9,6 +9,7 @@
 #include "io_uring.h"
 #include "notif.h"
 #include "rsrc.h"
+#include "zcrx.h"
 
 static void io_notif_tw_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 {
@@ -31,6 +32,11 @@ static void io_notif_tw_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 		if (nd->account_pages && notif->ctx->user) {
 			__io_unaccount_mem(notif->ctx->user, nd->account_pages);
 			nd->account_pages = 0;
+		}
+		if (unlikely(nd->maio_managed_cpu >= 0)) {
+			io_zcrx_maio_tx_managed_put(notif->buf_node->buf->priv,
+						    nd->maio_managed_cpu);
+			nd->maio_managed_cpu = -1;
 		}
 
 		nd = nd->next;
@@ -126,6 +132,7 @@ struct io_kiocb *io_alloc_notif(struct io_ring_ctx *ctx)
 	nd = io_notif_to_data(notif);
 	nd->zc_report = false;
 	nd->account_pages = 0;
+	nd->maio_managed_cpu = -1;
 	nd->next = NULL;
 	nd->head = nd;
 

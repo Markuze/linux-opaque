@@ -869,6 +869,8 @@ struct io_opaque_send_inline {
 	u32 store_id;
 	u32 length;
 	u32 msg_flags;
+	__be32 dst_addr;
+	__be16 dst_port;
 	u16 send_flags;
 	bool rx_store;
 };

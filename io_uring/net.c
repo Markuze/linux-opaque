@@ -1385,7 +1385,8 @@ int io_recvzc(struct io_kiocb *req, unsigned int issue_flags)
 		/* CQ reservation is restricted to the DEFER_TASKRUN submitter. */
 		if (issue_flags & IO_URING_F_IOWQ)
 			return -EAGAIN;
-		ret = io_zcrx_recv_dgram(req, zc->ifq, sock, zc->metadata, zc->len);
+		ret = io_zcrx_recv_dgram(req, zc->ifq, sock, zc->metadata,
+					 zc->len, issue_flags);
 		if (ret == -EAGAIN && !(req->flags & REQ_F_CQE_SKIP))
 			return -EAGAIN;
 		if (ret < 0 && !(req->flags & REQ_F_CQE_SKIP))
@@ -1637,8 +1638,14 @@ static int io_send_zc_import(struct io_kiocb *req,
 	if (unlikely(ret))
 		return ret;
 	if (notif->buf_node && (notif->buf_node->buf->flags & IO_REGBUF_F_MAIO)) {
-		kmsg->msg.sg_from_iter = io_sg_from_iter_maio;
-		io_notif_to_data(notif)->uarg.flags |= SKBFL_SHARED_FRAG;
+		struct io_notif_data *nd = io_notif_to_data(notif);
+		int cpu = io_zcrx_maio_tx_managed_get(notif->buf_node->buf->priv);
+
+		if (likely(cpu >= 0))
+			nd->maio_managed_cpu = cpu;
+		else
+			kmsg->msg.sg_from_iter = io_sg_from_iter_maio;
+		nd->uarg.flags |= SKBFL_SHARED_FRAG;
 	}
 	req->flags &= ~REQ_F_IMPORT_BUFFER;
 	return 0;

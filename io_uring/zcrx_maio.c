@@ -429,9 +429,31 @@ int io_zcrx_kmem_init_area(struct io_zcrx_area *area)
 	return io_opaque_gc_init(area);
 }
 
+bool io_zcrx_kmem_has_managed_tx(struct io_zcrx_kmem *kmem)
+{
+	int cpu;
+
+	if (likely(!READ_ONCE(kmem->tx_managed_used) ||
+		   READ_ONCE(kmem->tx_managed_drained)))
+		return false;
+	io_zcrx_kmem_mark_rx(kmem);
+	for_each_possible_cpu(cpu) {
+		if (atomic_long_read(&per_cpu_ptr(kmem->cpu, cpu)->tx_managed_inflight) > 0)
+			return true;
+	}
+	/*
+	 * has_rx_returns == 1 with a full barrier guarantees no new managed TX
+	 * can pass the Dekker check; all prior ones have reached zero.
+	 */
+	smp_mb();
+	WRITE_ONCE(kmem->tx_managed_drained, 1);
+	return false;
+}
+
 void io_zcrx_kmem_free_area(struct io_zcrx_area *area)
 {
 	struct io_zcrx_kmem *kmem = area->kmem;
+	int cpu;
 	u32 i;
 
 	io_opaque_gc_destroy(area);
@@ -439,6 +461,12 @@ void io_zcrx_kmem_free_area(struct io_zcrx_area *area)
 	 * Every pool is gone and every holder has returned its pages, so each
 	 * slot is FREE (possibly hinted), in limbo or gone.
 	 */
+	if (kmem->cpu)
+		for_each_possible_cpu(cpu) {
+			struct io_zcrx_slot_cpu *sc = per_cpu_ptr(kmem->cpu, cpu);
+
+			WARN_ON_ONCE(atomic_long_read(&sc->tx_managed_inflight));
+		}
 	if (kmem->state)
 		for (i = 0; i < area->nia.num_niovs; i++) {
 			WARN_ON_ONCE(kmem->state[i] == IO_ZCRX_KSLOT_OWNED);
@@ -981,7 +1009,7 @@ static bool io_zcrx_slot_fast_publish(struct io_zcrx_area *area, u32 idx)
 	if (unlikely(zcrx_diag_read(maio_diag(kmem), FAST_CLOSED_READ, READ_ONCE(kmem->closed)) ||
 		     zcrx_diag_read(maio_diag(kmem), FAST_OWNER_READ,
 				    READ_ONCE(kmem->gc_slots[idx].owner)) ||
-		     !page_pool_page_is_quiet(page))) {
+		     !io_zcrx_kmem_page_is_quiet(kmem, page))) {
 		/* Finish the reservation before a GC begin can acquire OWNED. */
 		zcrx_diag_do(maio_diag(kmem), FAST_UNRESERVE,
 			     /* End reservation before any GC claim can acquire OWNED. */
@@ -1031,10 +1059,11 @@ void io_zcrx_kmem_return_slot(struct io_zcrx_area *area, u32 idx)
 
 	io_zcrx_slot_stat(IO_ZCRX_S_RETURN, 1);
 	zcrx_diag(maio_diag(kmem), RETURN, 1);
+	io_zcrx_kmem_mark_rx(kmem);
 	if (likely(!zcrx_diag_read(maio_diag(kmem), RETURN_CLOSED_READ, READ_ONCE(kmem->closed)) &&
 		   !zcrx_diag_read(maio_diag(kmem), RETURN_OWNER_READ,
 				    READ_ONCE(kmem->gc_slots[idx].owner)) &&
-		   page_pool_page_is_quiet(page) &&
+		   io_zcrx_kmem_page_is_quiet(kmem, page) &&
 		   io_zcrx_slot_fast_publish(area, idx))) {
 		io_zcrx_slot_stat(IO_ZCRX_S_QUIET, 1);
 		zcrx_diag(maio_diag(kmem), RETURN_FAST_QUIET, 1);
@@ -1059,7 +1088,7 @@ void io_zcrx_kmem_return_slot(struct io_zcrx_area *area, u32 idx)
 			zcrx_diag(maio_diag(kmem), RETURN_CLOSED, 1);
 			zcrx_diag_do(maio_diag(kmem), STATE_GONE_WRITE,
 				     WRITE_ONCE(kmem->state[idx], IO_ZCRX_KSLOT_GONE));
-		} else if (page_pool_page_is_quiet(page)) {
+		} else if (io_zcrx_kmem_page_is_quiet(kmem, page)) {
 			io_zcrx_slot_stat(IO_ZCRX_S_QUIET, 1);
 			zcrx_diag(maio_diag(kmem), RETURN_QUIET, 1);
 			io_zcrx_slot_publish(area, idx);
@@ -1112,6 +1141,7 @@ static u32 io_zcrx_slot_fast_publish_batch(struct io_zcrx_area *area,
 		nr_slow = nr;
 		goto out;
 	}
+	io_zcrx_kmem_mark_rx(kmem);
 	for (i = 0; i < nr; i++) {
 		u32 idx = idxs[i];
 		struct page *page = area->mem.pages[idx];
@@ -1120,7 +1150,7 @@ static u32 io_zcrx_slot_fast_publish_batch(struct io_zcrx_area *area,
 					    READ_ONCE(kmem->closed)) ||
 			     zcrx_diag_read(maio_diag(kmem), RETURN_OWNER_READ,
 					    READ_ONCE(kmem->gc_slots[idx].owner)) ||
-			     !page_pool_page_is_quiet(page))) {
+			     !io_zcrx_kmem_page_is_quiet(kmem, page))) {
 			slow[nr_slow++] = idx;
 			continue;
 		}
@@ -1134,7 +1164,7 @@ static u32 io_zcrx_slot_fast_publish_batch(struct io_zcrx_area *area,
 					    READ_ONCE(kmem->closed)) ||
 			     zcrx_diag_read(maio_diag(kmem), FAST_OWNER_READ,
 					    READ_ONCE(kmem->gc_slots[idx].owner)) ||
-			     !page_pool_page_is_quiet(page))) {
+			     !io_zcrx_kmem_page_is_quiet(kmem, page))) {
 			zcrx_diag_do(maio_diag(kmem), FAST_UNRESERVE,
 				     /* End reservation before any GC claim acquires OWNED. */
 				     smp_store_release(&kmem->state[idx],
@@ -1307,7 +1337,7 @@ static void io_zcrx_kmem_reclaim(struct io_zcrx_area *area, unsigned int want,
 	while (scan-- && want) {
 		u32 idx = io_zcrx_limbo_pop(area);
 
-		if (page_pool_page_is_quiet(area->mem.pages[idx])) {
+		if (io_zcrx_kmem_page_is_quiet(kmem, area->mem.pages[idx])) {
 			io_zcrx_slot_publish(area, idx);
 			io_zcrx_maio_stat_add(area->ifq,
 					      offsetof(struct zcrx_stats, limbo_leave), 1);
@@ -1890,7 +1920,8 @@ static unsigned int io_zcrx_kmem_take_batch(struct io_zcrx_area *area,
 	unsigned int got = 0, tries = 2;
 
 	if (unlikely(!want || zcrx_diag_read(area_diag(area), TAKE_CLOSED_READ,
-					     READ_ONCE(area->kmem->closed))))
+					     READ_ONCE(area->kmem->closed)) ||
+		     io_zcrx_kmem_has_managed_tx(area->kmem)))
 		return 0;
 	while (got < want && tries--) {
 		unsigned int need = want - got;
@@ -2029,7 +2060,7 @@ io_zcrx_stock_take_leaf(struct io_zcrx_area *area, u32 *slots, unsigned int want
 	u32 hints[IO_ZCRX_SLOT_HINTS], nr_hints = 0;
 	unsigned int got = 0;
 
-	if (leaf == U32_MAX)
+	if (leaf == U32_MAX || unlikely(io_zcrx_kmem_has_managed_tx(kmem)))
 		return 0;
 	idx = leaf << IO_ZCRX_STOCK_SHIFT;
 	end = min_t(u64, (u64)idx + IO_ZCRX_STOCK_FANOUT, area->nia.num_niovs);
@@ -2593,6 +2624,12 @@ void io_zcrx_maio_page_put(struct io_zcrx_ifq *ifq, struct page *page)
 
 	pp = netmem_get_pp(netmem);
 	if (pp) {
+		io_zcrx_kmem_mark_rx(area->kmem);
+		if (unlikely(io_zcrx_kmem_has_managed_tx(area->kmem)) &&
+		    !WARN_ON_ONCE(!io_zcrx_kmem_lookup(area, page, &idx))) {
+			io_zcrx_kmem_park_slot(pp, area, idx);
+			return;
+		}
 		zcrx_diag(zcrx_diag_ptr(ifq), PAGE_PUT_POOL, 1);
 		page_pool_put_unrefed_netmem(pp, netmem, -1, false);
 		return;
@@ -2614,6 +2651,12 @@ void __io_zcrx_maio_page_put_last(struct io_zcrx_ifq *ifq, struct page *page)
 	u32 idx;
 
 	if (pp) {
+		io_zcrx_kmem_mark_rx(area->kmem);
+		if (unlikely(io_zcrx_kmem_has_managed_tx(area->kmem)) &&
+		    !WARN_ON_ONCE(!io_zcrx_kmem_lookup(area, page, &idx))) {
+			io_zcrx_kmem_park_slot(pp, area, idx);
+			return;
+		}
 		page_pool_put_unrefed_netmem(pp, netmem, -1, false);
 		return;
 	}
@@ -2653,6 +2696,12 @@ void io_zcrx_maio_page_put_batch(struct io_zcrx_ifq *ifq, struct page **pages,
 				continue;
 			pp = netmem_get_pp(netmem);
 			if (pp) {
+				io_zcrx_kmem_mark_rx(area->kmem);
+				if (unlikely(io_zcrx_kmem_has_managed_tx(area->kmem)) &&
+				    !WARN_ON_ONCE(!io_zcrx_kmem_lookup(area, page, &idx))) {
+					io_zcrx_kmem_park_slot(pp, area, idx);
+					continue;
+				}
 				zcrx_diag(zcrx_diag_ptr(ifq), PAGE_PUT_POOL, 1);
 				pp_batch[nr_pp++] = netmem;
 				continue;
@@ -2712,6 +2761,8 @@ struct page *io_zcrx_maio_copy_page(struct io_zcrx_ifq *ifq, u64 *area_off)
 	struct page *page;
 	bool got_page;
 	u32 idx = 0;
+
+	io_zcrx_kmem_mark_rx(area->kmem);
 	got_page = io_zcrx_kmem_take(area, &idx, 1, &exhausted);
 	zcrx_diag_outcome(zcrx_diag_ptr(ifq), COPY_TAKE, got_page, got_page);
 
@@ -2757,8 +2808,9 @@ struct page *io_zcrx_maio_alloc_run(struct io_zcrx_ifq *ifq, u32 want_pages,
 		return base;
 	}
 
+	io_zcrx_kmem_mark_rx(kmem);
 	spin_lock_bh(&ifq->alloc_lock);
-	if (!kmem->closed && kmem->nr_chunks) {
+	if (!kmem->closed && kmem->nr_chunks && !io_zcrx_kmem_has_managed_tx(kmem)) {
 		u32 try_want = want;
 
 		while (try_want >= 2 && !got) {

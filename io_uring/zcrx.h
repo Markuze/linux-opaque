@@ -151,6 +151,7 @@ struct io_zcrx_slot_cpu {
 	struct io_zcrx_slot_cache task;
 	struct io_zcrx_slot_cache irq;
 	u32 last_chunk;
+	atomic_long_t tx_managed_inflight;
 };
 
 /*
@@ -209,6 +210,14 @@ struct io_zcrx_kmem {
 	 * comes back releases its page. ->alloc_lock
 	 */
 	u8			closed;
+	/*
+	 * Dekker handoff between TX-only managed MAIO SEND_ZC (SKBFL_MANAGED_FRAG_REFS)
+	 * and RX slot return/refill paths. Once has_rx_returns is set, no new
+	 * managed TX starts and RX checks drain any prior tx_managed_inflight.
+	 */
+	u8			has_rx_returns;
+	u8			tx_managed_used;
+	u8			tx_managed_drained;
 };
 
 struct io_zcrx_area {
@@ -344,8 +353,58 @@ int io_zcrx_recv(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 		 struct socket *sock, unsigned int flags,
 		 unsigned issue_flags, unsigned int *len);
 int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
-		       struct socket *sock, unsigned long metadata, unsigned int limit);
+		       struct socket *sock, unsigned long metadata,
+		       unsigned int limit, unsigned int issue_flags);
 int io_zcrx_dgram_prep(struct io_kiocb *req);
+bool io_zcrx_kmem_has_managed_tx(struct io_zcrx_kmem *kmem);
+
+static inline void io_zcrx_kmem_mark_rx(struct io_zcrx_kmem *kmem)
+{
+	if (unlikely(!READ_ONCE(kmem->has_rx_returns))) {
+		WRITE_ONCE(kmem->has_rx_returns, 1);
+		/* Pairs with smp_mb__after_atomic() in io_zcrx_maio_tx_managed_get(). */
+		smp_mb();
+	}
+}
+
+static inline bool io_zcrx_kmem_page_is_quiet(struct io_zcrx_kmem *kmem,
+					      struct page *page)
+{
+	return !io_zcrx_kmem_has_managed_tx(kmem) &&
+	       page_pool_page_is_quiet(page);
+}
+
+static inline int io_zcrx_maio_tx_managed_get(void *priv)
+{
+	struct io_zcrx_ifq *ifq = priv;
+	struct io_zcrx_kmem *kmem = ifq->areas[0]->kmem;
+	int cpu;
+
+	if (unlikely(READ_ONCE(kmem->has_rx_returns)))
+		return -1;
+	if (unlikely(!READ_ONCE(kmem->tx_managed_used))) {
+		WRITE_ONCE(kmem->tx_managed_used, 1);
+		/* Ensure tx_managed_used is visible before tx_managed_inflight. */
+		smp_wmb();
+	}
+	cpu = raw_smp_processor_id();
+	atomic_long_inc(&per_cpu_ptr(kmem->cpu, cpu)->tx_managed_inflight);
+	/* Pairs with smp_mb() in io_zcrx_kmem_mark_rx() for Dekker handoff. */
+	smp_mb__after_atomic();
+	if (unlikely(READ_ONCE(kmem->has_rx_returns))) {
+		atomic_long_dec(&per_cpu_ptr(kmem->cpu, cpu)->tx_managed_inflight);
+		return -1;
+	}
+	return cpu;
+}
+
+static inline void io_zcrx_maio_tx_managed_put(void *priv, int cpu)
+{
+	struct io_zcrx_ifq *ifq = priv;
+	struct io_zcrx_kmem *kmem = ifq->areas[0]->kmem;
+
+	atomic_long_dec(&per_cpu_ptr(kmem->cpu, cpu)->tx_managed_inflight);
+}
 struct io_mapped_region *io_zcrx_get_region(struct io_ring_ctx *ctx,
 					    unsigned int id);
 struct io_mapped_region *io_zcrx_get_area_region(struct io_ring_ctx *ctx,
@@ -568,7 +627,7 @@ static inline int io_zcrx_recv(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 
 static inline int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 				     struct socket *sock, unsigned long metadata,
-				     unsigned int limit)
+				     unsigned int limit, unsigned int issue_flags)
 {
 	return -EOPNOTSUPP;
 }
@@ -576,6 +635,15 @@ static inline int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *i
 static inline int io_zcrx_dgram_prep(struct io_kiocb *req)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline int io_zcrx_maio_tx_managed_get(void *priv)
+{
+	return -1;
+}
+
+static inline void io_zcrx_maio_tx_managed_put(void *priv, int cpu)
+{
 }
 
 static inline struct io_mapped_region *io_zcrx_get_region(struct io_ring_ctx *ctx,

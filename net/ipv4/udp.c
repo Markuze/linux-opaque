@@ -1609,67 +1609,74 @@ back_from_confirm:
 		struct inet_cork cork;
 
 		if (copied) {
-			unsigned int max_frags = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
-			bool over_frags = iov_iter_npages(&msg->msg_iter,
-							  max_frags + 1) > max_frags;
 			bool zc_managed = (msg->msg_flags & MSG_ZEROCOPY) &&
 					  msg->msg_ubuf;
-			bool can_zc_or_splice;
+			bool can_zc_or_splice = (msg->msg_flags & MSG_SPLICE_PAGES) ||
+						zc_managed;
 
-			if (zc_managed) {
-				unsigned int fragsize = ip_sk_use_pmtu(sk) ?
-					dst4_mtu(&rt->dst) :
-					READ_ONCE(rt->dst.dev->mtu);
-				unsigned int mtu = ipc.gso_size ? IP_MAX_MTU :
-						   min(fragsize, IP_MAX_MTU);
-				unsigned int fraghdrlen = sizeof(struct iphdr) +
-					(ipc.opt ? ipc.opt->opt.optlen : 0);
+			if (!can_zc_or_splice) {
+				*copied = true;
+			} else {
+				unsigned int max_frags =
+					READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+				bool over_frags = iov_iter_npages(&msg->msg_iter,
+								  max_frags + 1) > max_frags;
 
-				if (!(rt->dst.dev->features & NETIF_F_SG) ||
-				    !(rt->dst.dev->features &
-				      (NETIF_F_HW_CSUM | NETIF_F_IP_CSUM)) ||
-				    ((msg->msg_flags & MSG_MORE) &&
-				     !ipc.gso_size) ||
-				    (rt->dst.header_len &&
-				     !(rt->dst.dev->features &
-				       NETIF_F_HW_ESP_TX_CSUM)) ||
-				    ulen + fraghdrlen > mtu) {
-					msg->msg_flags &= ~MSG_ZEROCOPY;
-					msg->msg_flags |= MSG_SPLICE_PAGES;
+				if (zc_managed) {
+					unsigned int fragsize = ip_sk_use_pmtu(sk) ?
+						dst4_mtu(&rt->dst) :
+						READ_ONCE(rt->dst.dev->mtu);
+					unsigned int mtu = ipc.gso_size ? IP_MAX_MTU :
+							   min(fragsize, IP_MAX_MTU);
+					unsigned int fraghdrlen = sizeof(struct iphdr) +
+						(ipc.opt ? ipc.opt->opt.optlen : 0);
+
+					if (!(rt->dst.dev->features & NETIF_F_SG) ||
+					    !(rt->dst.dev->features &
+					      (NETIF_F_HW_CSUM | NETIF_F_IP_CSUM)) ||
+					    ((msg->msg_flags & MSG_MORE) &&
+					     !ipc.gso_size) ||
+					    (rt->dst.header_len &&
+					     !(rt->dst.dev->features &
+					       NETIF_F_HW_ESP_TX_CSUM)) ||
+					    ulen + fraghdrlen > mtu) {
+						msg->msg_flags &= ~MSG_ZEROCOPY;
+						msg->msg_flags |= MSG_SPLICE_PAGES;
+						msg->msg_ubuf = NULL;
+						msg->sg_from_iter = NULL;
+						zc_managed = false;
+					}
+				}
+
+				can_zc_or_splice = (msg->msg_flags & MSG_SPLICE_PAGES) ||
+						   zc_managed;
+				if (over_frags && can_zc_or_splice &&
+				    (rt->dst.dev->features & NETIF_F_SG) &&
+				    ipc.gso_size && len > ipc.gso_size &&
+				    iov_iter_is_bvec(&msg->msg_iter)) {
+					int ret;
+
+					ret = udp_sendmsg_gso_splice(sk, fl4, msg, len,
+								     &ipc, &rt, copied,
+								     max_frags);
+					if (ret >= 0) {
+						len = ret;
+						err = 0;
+					} else {
+						err = ret;
+					}
+					goto out;
+				}
+
+				/* Never retry a partially transmitted datagram. */
+				*copied = !can_zc_or_splice ||
+					!(rt->dst.dev->features & NETIF_F_SG) ||
+					over_frags;
+				if (*copied) {
+					msg->msg_flags &= ~(MSG_SPLICE_PAGES | MSG_ZEROCOPY);
 					msg->msg_ubuf = NULL;
 					msg->sg_from_iter = NULL;
-					zc_managed = false;
 				}
-			}
-
-			can_zc_or_splice = (msg->msg_flags & MSG_SPLICE_PAGES) ||
-					   zc_managed;
-			if (over_frags && can_zc_or_splice &&
-			    (rt->dst.dev->features & NETIF_F_SG) &&
-			    ipc.gso_size && len > ipc.gso_size &&
-			    iov_iter_is_bvec(&msg->msg_iter)) {
-				int ret;
-
-				ret = udp_sendmsg_gso_splice(sk, fl4, msg, len,
-							     &ipc, &rt, copied,
-							     max_frags);
-				if (ret >= 0) {
-					len = ret;
-					err = 0;
-				} else {
-					err = ret;
-				}
-				goto out;
-			}
-
-			/* Decide before sending: never retry a partially transmitted datagram. */
-			*copied = !can_zc_or_splice ||
-				!(rt->dst.dev->features & NETIF_F_SG) ||
-				over_frags;
-			if (*copied) {
-				msg->msg_flags &= ~(MSG_SPLICE_PAGES | MSG_ZEROCOPY);
-				msg->msg_ubuf = NULL;
-				msg->sg_from_iter = NULL;
 			}
 		}
 
@@ -2287,10 +2294,13 @@ again:
 		spin_unlock_bh(&queue->lock);
 		return -EBUSY;
 	}
-	spin_lock(&sk->sk_receive_queue.lock);
-	skb_queue_splice_tail_init(&sk->sk_receive_queue, queue);
-	spin_unlock(&sk->sk_receive_queue.lock);
 	skb = skb_peek(queue);
+	if (!skb && !skb_queue_empty_lockless(&sk->sk_receive_queue)) {
+		spin_lock(&sk->sk_receive_queue.lock);
+		skb_queue_splice_tail_init(&sk->sk_receive_queue, queue);
+		spin_unlock(&sk->sk_receive_queue.lock);
+		skb = skb_peek(queue);
+	}
 	if (skb)
 		skb_get(skb);
 	spin_unlock_bh(&queue->lock);
