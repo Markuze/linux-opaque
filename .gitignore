@@ -196,3 +196,6 @@ sphinx_*/
 
 # bc language scripts (not LLVM bitcode)
 !kernel/time/timeconst.bc
+
+# Local QA scratch/benchmark harness (untracked)
+/qa/

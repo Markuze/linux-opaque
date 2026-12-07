@@ -1,0 +1,27 @@
+# Exported kernel UAPI headers and temporary kbuild workspace
+/.uapi-build/
+/.uapi-headers/
+
+# Build outputs
+/build/
+/blockbench/build/
+/libdp.a
+*.o
+*.d
+__pycache__/
+*.pyc
+
+# Compiled reference binaries
+/okvs/okvs
+/obench/obench
+/libdp/tests/dp_echo
+/libdp/tests/opaque_smoke
+/libdp/tests/maio_smoke
+/blockbench/blockbench
+/blockbench/blockbench-opaque
+/fwdbase/fb
+/fwdbase/fb_sockmap
+/fwdbase/fb_opaque
+/fwdbase/fb_uring
+/fwdbase/fb_udp
+/fwdbase/zcrx_probe
