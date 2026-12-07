@@ -6971,7 +6971,9 @@ int io_opaque_block_source_check(const struct io_opaque_data *data)
 	     extent = io_opaque_data_next(data, extent)) {
 		struct io_opaque_backing *root = extent->backing;
 
-		if (!root->block_private || root->area || root->ref != IO_OPAQUE_REF_UNIT)
+		if (!root->block_private || root->area ||
+		    (root->ref != IO_OPAQUE_REF_UNIT &&
+		     root->ref != IO_OPAQUE_REF_PAGE))
 			return -EOPNOTSUPP;
 	}
 	return 0;
