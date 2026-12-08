@@ -3030,48 +3030,34 @@ static void io_zcrx_udp_stat_add(struct io_zcrx_ifq *ifq, size_t offset, u64 n)
 	spin_unlock_bh(&ifq->alloc_lock);
 }
 
-static int io_zcrx_udp_commit(struct io_kiocb *req, struct sock *sk,
-			      struct sk_buff *skb, struct io_zcrx_udp *udp,
-			      struct page *metadata, bool mark_dirty)
+static void io_zcrx_udp_publish_urefs(struct io_zcrx_udp *udp)
 {
-	struct io_uring_cqe *cqe;
-	size_t copy_len;
 	unsigned int idx;
-	void *dst;
-	int ret = -EAGAIN;
 
-	if (!io_defer_get_uncommited_cqe(req->ctx, &cqe))
-		return -ENOSPC;
-	if (udp_zcrx_commit_skb(sk, skb)) {
-		io_zcrx_udp_settle_steals(skb, udp);
-		BPF_CGROUP_RUN_SA_PROG(sk, (struct sockaddr *)&udp->desc.peer,
-				       &udp->desc.peer_len, CGROUP_UDP4_RECVMSG);
+	for (idx = 0; idx < udp->nr; idx++)
+		io_zcrx_get_uref(udp->slots[idx]);
+	if (IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG) &&
+	    udp->desc.in_place_bytes) {
+		struct io_zcrx_ifq *ifq = udp->slots[0].area->ifq;
+		u32 refs = 0;
+
 		for (idx = 0; idx < udp->nr; idx++)
-			io_zcrx_get_uref(udp->slots[idx]);
-		if (IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG) &&
-		    udp->desc.in_place_bytes) {
-			struct io_zcrx_ifq *ifq = udp->slots[0].area->ifq;
-			u32 refs = 0;
-
-			for (idx = 0; idx < udp->nr; idx++)
-				refs += !(udp->desc.ranges[idx].flags & IORING_ZCRX_RANGE_COPIED);
-			io_zcrx_udp_stat_add(ifq, offsetof(struct zcrx_stats, dgram_ref_count),
-					     refs);
-			io_zcrx_udp_stat_add(ifq, offsetof(struct zcrx_stats, dgram_ref_bytes),
-					     udp->desc.in_place_bytes);
-		}
-		copy_len = offsetof(struct io_uring_zcrx_dgram, ranges) +
-			   udp->nr * sizeof(udp->desc.ranges[0]);
-		dst = kmap_local_page(metadata);
-		memcpy(dst, &udp->desc, copy_len);
-		kunmap_local(dst);
-		if (mark_dirty)
-			set_page_dirty_lock(metadata);
-		UDP_INC_STATS(sock_net(sk), UDP_MIB_INDATAGRAMS);
-		ret = udp->desc.len;
-	} else {
-		req_set_fail(req);
+			refs += !(udp->desc.ranges[idx].flags &
+				  IORING_ZCRX_RANGE_COPIED);
+		io_zcrx_udp_stat_add(ifq,
+				     offsetof(struct zcrx_stats,
+					      dgram_ref_count),
+				     refs);
+		io_zcrx_udp_stat_add(ifq,
+				     offsetof(struct zcrx_stats,
+					      dgram_ref_bytes),
+				     udp->desc.in_place_bytes);
 	}
+}
+
+static void io_zcrx_udp_fill_cqe(struct io_kiocb *req,
+				 struct io_uring_cqe *cqe, int ret)
+{
 	cqe->user_data = req->cqe.user_data;
 	cqe->res = ret;
 	cqe->flags = 0;
@@ -3080,7 +3066,6 @@ static int io_zcrx_udp_commit(struct io_kiocb *req, struct sock *sk,
 	if (req->ctx->flags & (IORING_SETUP_CQE_MIXED | IORING_SETUP_CQE32))
 		memset(cqe->big_cqe, 0, sizeof(req->big_cqe));
 	req->flags |= REQ_F_CQE_SKIP;
-	return ret;
 }
 
 enum io_zcrx_udp_drop {
@@ -3121,33 +3106,45 @@ static void io_zcrx_udp_flush(struct io_zcrx_ifq *ifq)
 	io_zcrx_udp_stat_add(ifq, offsetof(struct zcrx_stats, dgram_rq_flush), 1);
 }
 
-static int io_zcrx_udp_recv_pinned_scratch(struct io_kiocb *req,
-					   struct io_zcrx_ifq *ifq,
-					   struct socket *sock,
-					   struct page *page,
-					   unsigned int limit,
-					   struct io_zcrx_udp *udp,
-					   bool mark_dirty)
+static int io_zcrx_udp_recv_common(struct io_kiocb *req,
+				   struct io_zcrx_ifq *ifq,
+				   struct socket *sock,
+				   struct page *page,
+				   void __user *umeta,
+				   unsigned int limit,
+				   struct io_zcrx_udp *udp)
 {
 	struct sock *sk = sock->sk;
 	struct sk_buff *skb;
-	unsigned int idx, drops = 0;
-	bool flushed = false;
+	struct io_uring_cqe *cqe;
+	unsigned int drops = 0;
+	bool flushed = false, locked = false;
+	size_t copy_len;
 	int ret, off;
 
-	if (io_zcrx_kmem_lookup(ifq->areas[0], page, &idx))
-		return -EINVAL;
-	lock_sock(sk);
-	if (READ_ONCE(sk->sk_prot) != &udp_prot || sock_rx_owned(sk) ||
-	    READ_ONCE(sk->sk_user_data) || udp_sk(sk)->encap_type) {
+	if (unlikely(page)) {
+		unsigned int idx;
+
+		if (io_zcrx_kmem_lookup(ifq->areas[0], page, &idx))
+			return -EINVAL;
+	}
+	/*
+	 * Take lock_sock only until ZCRX_MAPPED is published, which permanently
+	 * excludes named attachment. Steady-state UDP receives dequeue locklessly
+	 * via __skb_recv_udp()/udp_zcrx_commit_skb(), matching stock udp_recvmsg().
+	 */
+	if (unlikely(!udp_test_bit(ZCRX_MAPPED, sk))) {
+		lock_sock(sk);
+		locked = true;
+	}
+	if (unlikely(READ_ONCE(sk->sk_prot) != &udp_prot || sock_rx_owned(sk) ||
+		     READ_ONCE(sk->sk_user_data) ||
+		     READ_ONCE(udp_sk(sk)->encap_type))) {
 		ret = -EOPNOTSUPP;
 		goto unlock;
 	}
-	/* lock_sock excludes named attachment until this transaction finishes.
-	 * Do not persist a mode decision for failed setup/staging/claim attempts.
-	 */
 	sock_rps_record_flow(sk);
-	if (!READ_ONCE(ifq->netdev)) {
+	if (unlikely(!READ_ONCE(ifq->netdev))) {
 		io_zcrx_udp_flush(ifq);
 		flushed = true;
 	}
@@ -3188,20 +3185,63 @@ retry:
 			}
 			goto free_skb;
 		}
-		if (ret == -EMSGSIZE && skb->len > (limit ? limit : IO_ZCRX_UDP_MAX_LEN))
+		if (ret == -EMSGSIZE &&
+		    skb->len > (limit ? limit : IO_ZCRX_UDP_MAX_LEN))
 			goto free_skb;
-		io_zcrx_udp_drop(ifq, sk, skb, ret == -EMSGSIZE ? IO_ZCRX_UDP_RANGES :
-				 IO_ZCRX_UDP_UNSUPPORTED);
+		io_zcrx_udp_drop(ifq, sk, skb, ret == -EMSGSIZE ?
+				 IO_ZCRX_UDP_RANGES : IO_ZCRX_UDP_UNSUPPORTED);
 		goto next;
 	}
-	ret = io_zcrx_udp_commit(req, sk, skb, udp, page, mark_dirty);
-	if (ret < 0)
+	if (!io_defer_get_uncommited_cqe(req->ctx, &cqe)) {
+		ret = -ENOSPC;
 		goto abort;
-	/* Claim and publication succeeded while named attachment is excluded. */
-	if (unlikely(!udp_test_bit(ZCRX_MAPPED, sk)))
+	}
+	if (!udp_zcrx_commit_skb(sk, skb)) {
+		req_set_fail(req);
+		io_zcrx_udp_fill_cqe(req, cqe, -EAGAIN);
+		ret = -EAGAIN;
+		goto abort;
+	}
+	io_zcrx_udp_settle_steals(skb, udp);
+	if (unlikely(locked)) {
+		BPF_CGROUP_RUN_SA_PROG(sk, (struct sockaddr *)&udp->desc.peer,
+				       &udp->desc.peer_len,
+				       CGROUP_UDP4_RECVMSG);
 		udp_set_bit(ZCRX_MAPPED, sk);
-	skb_consume_udp(sk, skb, ret);
-	goto unlock;
+		skb_consume_udp(sk, skb, udp->desc.len);
+		release_sock(sk);
+		locked = false;
+	} else {
+		BPF_CGROUP_RUN_PROG_UDP4_RECVMSG_LOCK(sk,
+						      (struct sockaddr *)&udp->desc.peer,
+						      &udp->desc.peer_len);
+		skb_consume_udp(sk, skb, udp->desc.len);
+	}
+	copy_len = offsetof(struct io_uring_zcrx_dgram, ranges) +
+		   udp->nr * sizeof(udp->desc.ranges[0]);
+	if (likely(umeta)) {
+		if (unlikely(copy_to_user(umeta, &udp->desc, copy_len))) {
+			io_zcrx_udp_abort(udp);
+			UDP_INC_STATS(sock_net(sk), UDP_MIB_INERRORS);
+			req_set_fail(req);
+			ret = -EFAULT;
+		} else {
+			io_zcrx_udp_publish_urefs(udp);
+			UDP_INC_STATS(sock_net(sk), UDP_MIB_INDATAGRAMS);
+			ret = udp->desc.len;
+		}
+	} else {
+		void *dst = kmap_local_page(page);
+
+		memcpy(dst, &udp->desc, copy_len);
+		kunmap_local(dst);
+		set_page_dirty_lock(page);
+		io_zcrx_udp_publish_urefs(udp);
+		UDP_INC_STATS(sock_net(sk), UDP_MIB_INDATAGRAMS);
+		ret = udp->desc.len;
+	}
+	io_zcrx_udp_fill_cqe(req, cqe, ret);
+	return ret;
 next:
 	if (++drops == IO_ZCRX_UDP_DROP_BATCH) {
 		ret = -EAGAIN;
@@ -3214,7 +3254,8 @@ abort:
 free_skb:
 	consume_skb(skb);
 unlock:
-	release_sock(sk);
+	if (unlikely(locked))
+		release_sock(sk);
 	return ret;
 }
 
@@ -3224,8 +3265,8 @@ static int __maybe_unused io_zcrx_udp_recv_pinned(struct io_kiocb *req,
 						  struct page *page,
 						  unsigned int limit)
 {
-	return io_zcrx_udp_recv_pinned_scratch(req, ifq, sock, page, limit,
-					       req->async_data, true);
+	return io_zcrx_udp_recv_common(req, ifq, sock, page, NULL, limit,
+				       req->async_data);
 }
 
 int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
@@ -3235,7 +3276,6 @@ int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 	struct sock *sk = sock->sk;
 	struct msghdr msg = { .msg_flags = MSG_DONTWAIT };
 	struct io_zcrx_udp *udp, *udp_alloc = NULL;
-	struct page *page;
 	int ret;
 
 	BUILD_BUG_ON(sizeof(struct io_uring_zcrx_dgram) > PAGE_SIZE);
@@ -3249,10 +3289,13 @@ int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 		return ret;
 	if (!access_ok((void __user *)metadata, sizeof(struct io_uring_zcrx_dgram)))
 		return -EFAULT;
+	ret = io_zcrx_maio_check_user_range(ifq, metadata, PAGE_SIZE);
+	if (unlikely(ret))
+		return ret;
 	if (skb_queue_empty_lockless(&sk->sk_receive_queue) &&
 	    skb_queue_empty_lockless(&udp_sk(sk)->reader_queue) &&
 	    !READ_ONCE(sk->sk_err) && !sock_rx_owned(sk) &&
-	    !READ_ONCE(sk->sk_user_data) && !udp_sk(sk)->encap_type &&
+	    !READ_ONCE(sk->sk_user_data) && !READ_ONCE(udp_sk(sk)->encap_type) &&
 	    READ_ONCE(ifq->netdev))
 		return -EAGAIN;
 	if (likely(!(issue_flags & IO_URING_F_UNLOCKED))) {
@@ -3272,14 +3315,8 @@ int io_zcrx_recv_dgram(struct io_kiocb *req, struct io_zcrx_ifq *ifq,
 			return -ENOMEM;
 		udp = udp_alloc;
 	}
-	ret = pin_user_pages_fast(metadata, 1, FOLL_WRITE, &page);
-	if (ret != 1) {
-		kfree(udp_alloc);
-		return ret < 0 ? ret : -EFAULT;
-	}
-	ret = io_zcrx_udp_recv_pinned_scratch(req, ifq, sock, page, limit,
-					      udp, false);
-	unpin_user_pages_dirty_lock(&page, 1, ret >= 0);
+	ret = io_zcrx_udp_recv_common(req, ifq, sock, NULL,
+				      (void __user *)metadata, limit, udp);
 	kfree(udp_alloc);
 	return ret;
 }

@@ -398,6 +398,7 @@ void udp_destruct_common(struct sock *sk);
 void skb_consume_udp(struct sock *sk, struct sk_buff *skb, int len);
 int __udp_enqueue_schedule_skb(struct sock *sk, struct sk_buff *skb);
 void udp_skb_destructor(struct sock *sk, struct sk_buff *skb);
+void udp_rmem_release_batch(struct sock *sk, struct sk_buff_head *list);
 struct sk_buff *__skb_recv_udp(struct sock *sk, unsigned int flags, int *off,
 			       int *err);
 bool udp_zcrx_commit_skb(struct sock *sk, struct sk_buff *skb);

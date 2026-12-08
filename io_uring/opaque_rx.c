@@ -12,6 +12,7 @@
 #include <net/page_pool/memory_provider.h>
 #include <net/rps.h>
 #include <net/tcp.h>
+#include <net/udp.h>
 #include <trace/events/sock.h>
 
 #include "cancel.h"
@@ -452,6 +453,7 @@ static void io_opaque_rx_object_put_batch(struct io_opaque_rx *d,
 	object->nr = 0;
 	object->published = false;
 	object->has_writable = false;
+	object->gso_size = 0;
 	d->live--;
 	if (object->generation == U32_MAX) {
 		INIT_LIST_HEAD(&object->link);
@@ -469,6 +471,7 @@ static noinline void io_opaque_rx_object_put(struct io_opaque_rx *d,
 	object->nr = 0;
 	object->published = false;
 	object->has_writable = false;
+	object->gso_size = 0;
 	d->live--;
 	if (object->generation == U32_MAX) {
 		INIT_LIST_HEAD(&object->link);
@@ -501,6 +504,7 @@ static inline void io_opaque_rx_object_put_fast(struct io_opaque_rx *d,
 			object->nr = 0;
 			object->published = false;
 			object->has_writable = false;
+			object->gso_size = 0;
 			d->live--;
 			if (unlikely(object->generation == U32_MAX)) {
 				INIT_LIST_HEAD(&object->link);
@@ -1798,7 +1802,49 @@ int io_opaque_rx_attach_file(struct io_opaque_rx *d, struct file *file,
 	if (!s)
 		return -ENOSPC;
 	sock = sock_from_file(file);
-	if (!sock || sock->type != SOCK_STREAM || sock->sk->sk_protocol != IPPROTO_TCP)
+	if (!sock)
+		return -EOPNOTSUPP;
+	if (sock->type == SOCK_DGRAM && sock->sk->sk_family == AF_INET &&
+	    sock->sk->sk_protocol == IPPROTO_UDP) {
+		lock_sock(sock->sk);
+		write_lock_bh(&sock->sk->sk_callback_lock);
+		if (sock->sk->sk_rx_owner || sock->sk->sk_user_data ||
+		    sock->sk->sk_prot != sock->sk->sk_prot_creator ||
+		    udp_test_bit(ZCRX_MAPPED, sock->sk) ||
+		    udp_sk(sock->sk)->encap_type) {
+			ret = -EBUSY;
+		} else {
+			s->owner.actor = NULL;
+			s->owner.data = s;
+			s->owner.rcvlowat_one = false;
+			s->owner.error = NULL;
+			atomic_set(&s->terminal_error, 0);
+			s->file = get_file(file);
+			s->closed = false;
+			s->datagram = true;
+			s->eof = false;
+			s->drained = false;
+			s->error = 0;
+			s->next = 0;
+			s->frontier = 0;
+			s->token_generation++;
+			ids->epoch = max(ids->epoch, s->token_generation);
+			s->token = (u64)s->token_generation << 32 | s->index;
+			spin_lock(&udp_sk(sock->sk)->reader_queue.lock);
+			WRITE_ONCE(sock->sk->sk_rx_owner, &s->owner);
+			spin_unlock(&udp_sk(sock->sk)->reader_queue.lock);
+			ret = 0;
+		}
+		write_unlock_bh(&sock->sk->sk_callback_lock);
+		release_sock(sock->sk);
+		if (!ret) {
+			*token = s->token;
+			*status_index = s->index;
+			wake_up_interruptible_poll(sk_sleep(sock->sk), EPOLLIN);
+		}
+		return ret;
+	}
+	if (sock->type != SOCK_STREAM || sock->sk->sk_protocol != IPPROTO_TCP)
 		return -EOPNOTSUPP;
 	lock_sock(sock->sk);
 	write_lock_bh(&sock->sk->sk_callback_lock);
@@ -1819,6 +1865,7 @@ int io_opaque_rx_attach_file(struct io_opaque_rx *d, struct file *file,
 		atomic_set(&s->terminal_error, 0);
 		s->file = get_file(file);
 		s->closed = false;
+		s->datagram = false;
 		s->eof = false;
 		s->drained = false;
 		s->error = 0;
@@ -1885,8 +1932,12 @@ static void io_opaque_rx_close_stream(struct io_opaque_rx_stream *s)
 		sock = sock_from_file(s->file);
 		lock_sock(sock->sk);
 		write_lock_bh(&sock->sk->sk_callback_lock);
+		if (s->datagram)
+			spin_lock(&udp_sk(sock->sk)->reader_queue.lock);
 		if (sock->sk->sk_rx_owner == &s->owner)
 			WRITE_ONCE(sock->sk->sk_rx_owner, NULL);
+		if (s->datagram)
+			spin_unlock(&udp_sk(sock->sk)->reader_queue.lock);
 		write_unlock_bh(&sock->sk->sk_callback_lock);
 		release_sock(sock->sk);
 	}
@@ -2204,8 +2255,44 @@ int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 	if (send_flags & ~(IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_VECTOR |
 			   IORING_OPAQUE_SEND_DATAGRAM))
 		return -EINVAL;
-	if (send_flags & (IORING_OPAQUE_SEND_VECTOR | IORING_OPAQUE_SEND_DATAGRAM))
+	if (send_flags & IORING_OPAQUE_SEND_VECTOR)
 		return -EOPNOTSUPP;
+	if (unlikely(send_flags & IORING_OPAQUE_SEND_DATAGRAM)) {
+		struct sockaddr_in dst = {};
+
+		if (READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
+		    (msg_flags & ~MSG_DONTWAIT) ||
+		    (req->flags & (REQ_F_CQE_SKIP | REQ_F_FORCE_ASYNC)))
+			return -EINVAL;
+		if (!length || length > 65507)
+			return -EINVAL;
+		if (check_add_overflow(offset, (u64)length, &end))
+			return -EOVERFLOW;
+		if (addr3) {
+			if (addr3 > ULONG_MAX)
+				return -EFAULT;
+			if (copy_from_user(&dst, u64_to_user_ptr(addr3),
+					   sizeof(dst)))
+				return -EFAULT;
+			if (dst.sin_family != AF_INET || !dst.sin_port)
+				return -EINVAL;
+		}
+		if (unlikely(list_empty(&d->free_commands)))
+			return -ENOMEM;
+		cmd = io_kiocb_to_cmd(req, struct io_opaque_send_inline);
+		cmd->handle = handle;
+		cmd->offset = offset;
+		cmd->store_id = READ_ONCE(sqe->opaque_store_id);
+		cmd->length = length;
+		cmd->msg_flags = msg_flags;
+		cmd->dst_addr = dst.sin_addr.s_addr;
+		cmd->dst_port = dst.sin_port;
+		cmd->send_flags = send_flags;
+		cmd->rx_store = true;
+		if (msg_flags & MSG_DONTWAIT)
+			req->flags |= REQ_F_NOWAIT;
+		return 0;
+	}
 	if (addr3)
 		return -EOPNOTSUPP;
 	if (READ_ONCE(sqe->buf_index) || READ_ONCE(sqe->__pad2[0]) ||
@@ -2224,6 +2311,8 @@ int io_opaque_rx_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 	cmd->store_id = READ_ONCE(sqe->opaque_store_id);
 	cmd->length = length;
 	cmd->msg_flags = msg_flags;
+	cmd->dst_addr = 0;
+	cmd->dst_port = 0;
 	cmd->send_flags = send_flags;
 	cmd->rx_store = true;
 	if (msg_flags & MSG_DONTWAIT)
@@ -2574,15 +2663,397 @@ static void io_opaque_rx_final(struct io_opaque_rx_cmd *cmd, int result, bool tr
 			 io_opaque_rx_locator(cmd, IORING_OPAQUE_RX_CQE_FINAL));
 }
 
+static int io_opaque_rx_capture_dgram_part(struct io_opaque_rx_cmd *cmd,
+					   struct sk_buff *skb, bool shared,
+					   u32 *rem)
+{
+	struct io_opaque_rx *d = cmd->op.store->rx;
+	struct sk_buff *part;
+	u32 headlen, off = 0, i;
+	int ret;
+
+	if (++d->visits > IO_OPAQUE_RX_VISITS)
+		return -EAGAIN;
+	shared |= skb_shared(skb) || skb_cloned(skb) || skb_has_shared_frag(skb);
+	headlen = skb_headlen(skb);
+	while (off < headlen && *rem) {
+		void *source = skb->data + off;
+		struct page *page = virt_to_page(source);
+		bool locked = skb_head_is_locked(skb);
+		bool pool = io_opaque_rx_head_pool(skb, page);
+		bool copy = locked || shared;
+		u32 take = min(headlen - off, *rem);
+
+		if (!d->store->maio && pool && io_opaque_rx_maio_page(skb, page)) {
+			pool = false;
+			copy = true;
+		}
+		ret = io_opaque_rx_append_cause(cmd, page, offset_in_page(source),
+						take, pool, copy
+						RX_DIAG_ARGS(, locked ?
+							IORING_OPAQUE_RX_COPY_LINEAR :
+							copy ?
+							IORING_OPAQUE_RX_COPY_SHARED :
+							IORING_OPAQUE_RX_COPY_CAUSES));
+		if (ret < 0)
+			return ret;
+		off += ret;
+		*rem -= ret;
+	}
+	for (i = 0; i < skb_shinfo(skb)->nr_frags && *rem; i++) {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+		struct page *cached_page = NULL;
+		bool cached_pool = false, cached_copy = shared;
+		u32 frag_off = skb_frag_off(frag);
+		u32 take = min(skb_frag_size(frag), *rem);
+
+		if (++d->visits > IO_OPAQUE_RX_VISITS)
+			return -EAGAIN;
+		while (take) {
+			struct page *page = skb_frag_page(frag) +
+					    (frag_off >> PAGE_SHIFT);
+
+			if (page != cached_page) {
+				bool pool = IS_ENABLED(CONFIG_PAGE_POOL) &&
+					    skb->pp_recycle &&
+					    page_pool_page_is_pp(compound_head(page));
+
+				if (unlikely(!d->store->maio && pool &&
+					     io_opaque_rx_maio_page(skb, page))) {
+					cached_pool = false;
+					cached_copy = true;
+				} else {
+					cached_pool = pool;
+					cached_copy = shared;
+				}
+				cached_page = page;
+			}
+			ret = io_opaque_rx_append(cmd, page,
+						  offset_in_page(frag_off),
+						  take, cached_pool,
+						  cached_copy);
+			if (ret < 0)
+				return ret;
+			frag_off += ret;
+			take -= ret;
+			*rem -= ret;
+		}
+	}
+	skb_walk_frags(skb, part) {
+		if (!*rem)
+			break;
+		ret = io_opaque_rx_capture_dgram_part(cmd, part, shared, rem);
+		if (ret < 0)
+			return ret;
+	}
+	return 0;
+}
+
+static void io_opaque_rx_dgram_drop(struct sock *sk, struct sk_buff *skb,
+				    enum skb_drop_reason reason)
+{
+	struct sk_buff_head *queue = &udp_sk(sk)->reader_queue;
+
+	spin_lock_bh(&queue->lock);
+	udp_skb_destructor(sk, skb);
+	spin_unlock_bh(&queue->lock);
+	if (reason == SKB_DROP_REASON_UDP_CSUM)
+		UDP_INC_STATS(sock_net(sk), UDP_MIB_CSUMERRORS);
+	UDP_INC_STATS(sock_net(sk), UDP_MIB_INERRORS);
+	udp_drops_inc(sk);
+	kfree_skb_reason(skb, reason);
+}
+
+static bool io_opaque_rx_dgram_can_resume(struct io_opaque_rx_cmd *cmd)
+{
+	struct io_opaque_rx *d = cmd->op.store->rx;
+	u32 max_live = min(d->config.max_live, cmd->config.max_live);
+
+	if (io_opaque_rx_head(d))
+		return false;
+	if (!cmd->record_reserved &&
+	    d->tail - d->head + d->record_reservations >= d->config.ring_entries)
+		return false;
+	if (d->live >= max_live)
+		return false;
+	return d->roots_free - d->roots_reserved >= 2 &&
+	       d->extents_free - d->extents_reserved >= 3;
+}
+
+/*
+ * Lockless batch UDP receive into the mmapped vector ring: dequeues up to
+ * max_per_cqe datagrams from reader_queue without taking lock_sock(sk),
+ * captures each skb zero-copy (named page_pool or mapped MAIO), and batches
+ * rmem release and skb free outside locks.
+ */
+static noinline int __io_opaque_rx_run_dgram(struct io_opaque_rx_cmd *cmd)
+{
+	struct io_opaque_rx *d = cmd->op.store->rx;
+	struct io_opaque_rx_stream *s = cmd->stream;
+	struct socket *sock = s->file ? sock_from_file(s->file) : NULL;
+	struct sock *sk = sock ? sock->sk : NULL;
+	struct sk_buff_head *queue;
+	struct sk_buff_head batch, done_skbs;
+	struct sk_buff *skb;
+	u32 max_live = min(d->config.max_live, cmd->config.max_live);
+	u32 max_len = cmd->op.length;
+	u32 max_dlen = min(max_len, 65507U);
+	u32 want, pulled = 0, committed = 0, drops = 0;
+	bool transport = false;
+	int ret = 0, count;
+
+	io_opaque_rx_owner(d);
+	d->activations++;
+	d->visits = 0;
+	d->activation_bytes = 0;
+	if (test_bit(IO_CHECK_CQ_DROPPED_BIT, &d->ctx->check_cq))
+		io_opaque_rx_cq_loss(d);
+	if (cmd->op.canceled || d->closing || d->error || s->closed) {
+		ret = d->error ?: -ECANCELED;
+		goto final;
+	}
+	if (!sk) {
+		ret = -EOPNOTSUPP;
+		goto final;
+	}
+	if (s->status_version > U64_MAX - 8 || cmd->episode == U64_MAX) {
+		ret = -EOVERFLOW;
+		goto final;
+	}
+	if (test_bit(IO_CHECK_CQ_OVERFLOW_BIT, &d->ctx->check_cq)) {
+		io_opaque_rx_park(cmd, IORING_OPAQUE_RX_CQ, 1);
+		goto parked;
+	}
+	ret = io_opaque_recv_authorize(cmd->op.req, s->file, IO_OPAQUE_RX_BATCH);
+	if (ret)
+		goto final;
+	if (unlikely(READ_ONCE(sk->sk_prot) != sk->sk_prot_creator ||
+		     READ_ONCE(udp_sk(sk)->encap_type))) {
+		ret = -EOPNOTSUPP;
+		goto final;
+	}
+	if (unlikely(d->live >= max_live)) {
+		io_opaque_rx_park(cmd, IORING_OPAQUE_RX_LIVE_LIMIT, 1);
+		goto parked;
+	}
+	queue = &udp_sk(sk)->reader_queue;
+	if (skb_queue_empty_lockless(&sk->sk_receive_queue) &&
+	    skb_queue_empty_lockless(queue) &&
+	    !READ_ONCE(sk->sk_err) &&
+	    !(READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN)) {
+		if (unlikely(cmd->park)) {
+			if (!io_opaque_rx_dgram_can_resume(cmd))
+				goto parked;
+			io_opaque_rx_resume(cmd);
+		}
+		return IOU_RETRY;
+	}
+
+	sock_rps_record_flow(sk);
+	want = min(cmd->config.max_per_cqe - cmd->nr_ready, max_live - d->live);
+	__skb_queue_head_init(&batch);
+	__skb_queue_head_init(&done_skbs);
+
+	spin_lock_bh(&queue->lock);
+	if (unlikely(READ_ONCE(sk->sk_rx_owner) != &s->owner)) {
+		spin_unlock_bh(&queue->lock);
+		ret = -EOPNOTSUPP;
+		goto final;
+	}
+	if (skb_queue_len(queue) < want &&
+	    !skb_queue_empty_lockless(&sk->sk_receive_queue)) {
+		spin_lock(&sk->sk_receive_queue.lock);
+		skb_queue_splice_tail_init(&sk->sk_receive_queue, queue);
+		spin_unlock(&sk->sk_receive_queue.lock);
+	}
+	while (pulled < want && (skb = __skb_dequeue(queue)) != NULL) {
+		__skb_queue_tail(&batch, skb);
+		pulled++;
+	}
+	spin_unlock_bh(&queue->lock);
+
+	while ((skb = __skb_dequeue(&batch)) != NULL) {
+		u32 dlen, rem;
+		u64 saved_progress, saved_next;
+
+		if (unlikely(skb_is_gso(skb) &&
+			     !(skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4))) {
+			io_opaque_rx_dgram_drop(sk, skb,
+						SKB_DROP_REASON_SKB_BAD_GSO);
+			if (++drops == 32)
+				break;
+			continue;
+		}
+		if (unlikely(!skb_frags_readable(skb))) {
+			io_opaque_rx_dgram_drop(sk, skb,
+						SKB_DROP_REASON_SKB_UCOPY_FAULT);
+			if (++drops == 32)
+				break;
+			continue;
+		}
+		if (unlikely(udp_lib_checksum_complete(skb))) {
+			io_opaque_rx_dgram_drop(sk, skb,
+						SKB_DROP_REASON_UDP_CSUM);
+			if (++drops == 32)
+				break;
+			continue;
+		}
+		dlen = udp_skb_len(skb);
+		if (unlikely(!dlen || dlen > max_dlen)) {
+			io_opaque_rx_dgram_drop(sk, skb,
+						SKB_DROP_REASON_PKT_TOO_BIG);
+			if (++drops == 32)
+				break;
+			continue;
+		}
+		ret = io_opaque_rx_prepare_skb(cmd, skb);
+		if (unlikely(ret)) {
+			if (ret == -EAGAIN) {
+				__skb_queue_head(&batch, skb);
+				break;
+			}
+			io_opaque_rx_dgram_drop(sk, skb,
+						SKB_DROP_REASON_NOT_SPECIFIED);
+			ret = 0;
+			if (++drops == 32)
+				break;
+			continue;
+		}
+		cmd->op.length = dlen;
+		ret = io_opaque_rx_begin(cmd);
+		if (unlikely(ret)) {
+			if (ret == -ENOBUFS) {
+				io_opaque_rx_park(cmd,
+						  IORING_OPAQUE_RX_MAIO_SLOTS,
+						  (u64)io_opaque_rx_root_budget(dlen) *
+						  PAGE_SIZE);
+				ret = -EAGAIN;
+			}
+			cmd->op.length = max_len;
+			__skb_queue_head(&batch, skb);
+			break;
+		}
+		saved_progress = cmd->op.progress;
+		saved_next = s->next;
+		rem = dlen;
+		ret = io_opaque_rx_capture_dgram_part(cmd, skb, false, &rem);
+		cmd->op.length = max_len;
+		if (unlikely(ret < 0 || cmd->builder || rem)) {
+			if (cmd->builder) {
+				io_opaque_rx_seal(d, cmd->builder);
+				io_opaque_rx_unreserve(cmd);
+				io_opaque_rx_object_put(d, cmd->builder);
+				cmd->builder = NULL;
+			}
+			cmd->op.progress = saved_progress;
+			s->next = saved_next;
+			if (!ret)
+				ret = -EIO;
+			__skb_queue_head(&batch, skb);
+			break;
+		}
+		if (unlikely(skb_is_gso(skb) &&
+			     (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4))) {
+			struct io_opaque_rx_object *obj =
+				list_last_entry(&cmd->ready,
+						struct io_opaque_rx_object,
+						link);
+
+			obj->gso_size = skb_shinfo(skb)->gso_size;
+		}
+		d->activation_bytes += dlen;
+		__skb_queue_tail(&done_skbs, skb);
+		committed++;
+		if (d->activation_bytes >= IO_OPAQUE_RX_BATCH ||
+		    cmd->nr_ready >= cmd->config.max_per_cqe)
+			break;
+	}
+
+	spin_lock_bh(&queue->lock);
+	if (!skb_queue_empty(&batch))
+		skb_queue_splice_init(&batch, queue);
+	if (committed)
+		udp_rmem_release_batch(sk, &done_skbs);
+	s->drained = skb_queue_empty(queue) &&
+		     skb_queue_empty_lockless(&sk->sk_receive_queue);
+	spin_unlock_bh(&queue->lock);
+
+	while ((skb = __skb_dequeue(&done_skbs)) != NULL)
+		skb_consume_udp(sk, skb, udp_skb_len(skb));
+	if (committed)
+		SNMP_ADD_STATS(sock_net(sk)->mib.udp_statistics,
+			       UDP_MIB_INDATAGRAMS, committed);
+
+	if (unlikely(READ_ONCE(sk->sk_err)))
+		s->error = sock_error(sk);
+	if (unlikely(atomic_read(&s->terminal_error)))
+		s->error = atomic_read(&s->terminal_error);
+	if (unlikely((READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN) && s->drained))
+		s->eof = true;
+	if (unlikely(ret < 0 && ret != -EAGAIN))
+		goto final;
+	if (unlikely(s->eof || (s->error && s->drained))) {
+		ret = s->error;
+		transport = true;
+		goto final;
+	}
+	count = io_opaque_rx_publish(cmd, 0, 0);
+	if (unlikely(count < 0)) {
+		ret = count;
+		goto final;
+	}
+	if (unlikely(!io_opaque_rx_data_cqe(cmd, count))) {
+		ret = d->error;
+		goto final;
+	}
+	if (unlikely(test_bit(IO_CHECK_CQ_OVERFLOW_BIT, &d->ctx->check_cq)))
+		io_opaque_rx_park(cmd, IORING_OPAQUE_RX_CQ, 1);
+	if (unlikely(cmd->park)) {
+		if (!pulled && io_opaque_rx_dgram_can_resume(cmd))
+			io_opaque_rx_resume(cmd);
+		else
+			goto parked;
+	}
+	if (!s->drained || d->activation_bytes >= IO_OPAQUE_RX_BATCH ||
+	    d->visits >= IO_OPAQUE_RX_VISITS || count == cmd->config.max_per_cqe)
+		return IOU_REQUEUE;
+	return IOU_RETRY;
+parked:
+	if (d->error) {
+		ret = d->error;
+		goto final;
+	}
+	io_opaque_rx_status(cmd, -ENOBUFS, false);
+	if (cmd->episode != cmd->notified_episode &&
+	    !test_bit(IO_CHECK_CQ_OVERFLOW_BIT, &d->ctx->check_cq)) {
+		io_opaque_rx_post(cmd->op.req, -ENOBUFS, IORING_CQE_F_MORE,
+				  s->status_version,
+				  io_opaque_rx_locator(cmd, IORING_OPAQUE_RX_CQE_STATUS),
+				  false);
+		cmd->notified_episode = cmd->episode;
+	}
+	cmd->poll_armed = false;
+	return IOU_POLL_PARK;
+final:
+	if (d->error && !d->closing)
+		io_opaque_rx_stop(d->store);
+	io_opaque_rx_final(cmd, ret, transport);
+	return IOU_COMPLETE;
+}
+
 /* One bounded collection pass, inline in the arm's core poll task_work. */
 static int __io_opaque_rx_run(struct io_opaque_rx_cmd *cmd)
 {
 	struct io_opaque_rx *d = cmd->op.store->rx;
 	struct io_opaque_rx_stream *s = cmd->stream;
-	struct socket *sock = s->file ? sock_from_file(s->file) : NULL;
+	struct socket *sock;
 	read_descriptor_t desc = { .arg.data = s, .count = IO_OPAQUE_RX_BATCH };
 	bool transport = false;
 	int ret = 0, count;
+
+	if (unlikely(s->datagram))
+		return __io_opaque_rx_run_dgram(cmd);
+	sock = s->file ? sock_from_file(s->file) : NULL;
 
 	io_opaque_rx_owner(d);
 	d->activations++;
@@ -3055,6 +3526,11 @@ io_opaque_rx_send_promote(struct io_kiocb *req, struct io_opaque_store *store,
 	rcmd->op.offset = cmd->offset;
 	rcmd->op.length = cmd->length;
 	rcmd->op.total_length = cmd->length;
+	rcmd->op.destination = (struct sockaddr_in) {
+		.sin_family = AF_INET,
+		.sin_addr.s_addr = cmd->dst_addr,
+		.sin_port = cmd->dst_port,
+	};
 	rcmd->op.progress = 0;
 	rcmd->op.canceled = false;
 	rcmd->op.consumed = false;
@@ -3247,6 +3723,297 @@ done:
 					     issue_flags, ret, consumed);
 }
 
+static int io_opaque_rx_send_dgram_xmit(struct io_opaque_store *store,
+					struct io_opaque_rx_object *object,
+					struct socket *sock,
+					struct sockaddr_in *dst,
+					u64 start_off, u32 remaining,
+					u32 msg_flags, bool steal_last,
+					unsigned int issue_flags,
+					bool *stolen_any, bool *copied)
+{
+	struct io_opaque_rx *d = store->rx;
+	struct bio_vec bv[IO_OPAQUE_RX_SEND_BVECS];
+	struct io_opaque_rx_extent *extent;
+	struct msghdr msg = {};
+	u64 off = start_off, position = 0;
+	u32 done = 0, nr = 0, steal_in = 0, steal_out = 0;
+	u32 copy_max = READ_ONCE(io_opaque_send_copy_max);
+	bool zero_copy, maio_refs, pp_refs;
+	int ret;
+
+	*stolen_any = false;
+	*copied = false;
+	if (dst && dst->sin_port) {
+		msg.msg_name = dst;
+		msg.msg_namelen = sizeof(*dst);
+	}
+	msg.msg_flags = MSG_NOSIGNAL | msg_flags |
+			((issue_flags & IO_URING_F_NONBLOCK) ? MSG_DONTWAIT : 0);
+
+	if (copy_max && remaining <= copy_max && object->nr == 1) {
+		extent = list_first_entry(&object->extents,
+					  struct io_opaque_rx_extent, link);
+		if (likely(!PageHighMem(extent->root->page))) {
+			struct kvec kv = {
+				.iov_base = page_address(extent->root->page) +
+					    extent->offset + start_off,
+				.iov_len = remaining,
+			};
+
+			iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &kv, 1,
+				      remaining);
+			ret = security_socket_sendmsg(sock, &msg, remaining);
+			if (unlikely(ret))
+				return ret;
+			ret = udp_sendmsg_one_named(sock->sk, &msg, remaining,
+						    copied);
+			if (trace_sock_send_length_enabled())
+				trace_sock_send_length(sock->sk, ret, 0);
+			return ret;
+		}
+	}
+
+	zero_copy = !(copy_max && remaining <= copy_max);
+	maio_refs = zero_copy && d->store->maio && d->store->ubuf_pool &&
+		    d->store->ubuf_pool->maio;
+	pp_refs = zero_copy && IS_ENABLED(CONFIG_PAGE_POOL) &&
+		  !d->store->maio && d->store->ubuf_pool;
+	list_for_each_entry(extent, &object->extents, link) {
+		u32 start, bytes;
+
+		if (off >= position + extent->length) {
+			position += extent->length;
+			continue;
+		}
+		if (nr == ARRAY_SIZE(bv))
+			return -EIO;
+		start = off - position;
+		bytes = min(remaining - done, extent->length - start);
+		if (extent->root->kind == IO_OPAQUE_RX_COPY)
+			zero_copy = false;
+		if (maio_refs &&
+		    extent->root->kind != IO_OPAQUE_RX_MAIO_POOL &&
+		    extent->root->kind != IO_OPAQUE_RX_MAIO_COPY)
+			maio_refs = false;
+		if (pp_refs && extent->root->kind != IO_OPAQUE_RX_POOL)
+			pp_refs = false;
+		if (steal_last && extent->root->refs == 1 &&
+		    !extent->root->ref_stolen &&
+		    start + bytes == extent->length &&
+		    ((maio_refs && extent->root->kind == IO_OPAQUE_RX_MAIO_POOL) ||
+		     (pp_refs && extent->root->kind == IO_OPAQUE_RX_POOL)))
+			steal_in |= BIT(nr);
+		bvec_set_page(&bv[nr++], extent->root->page, bytes,
+			      extent->offset + start);
+		done += bytes;
+		off += bytes;
+		position += extent->length;
+		if (done == remaining)
+			break;
+	}
+	if (done != remaining || !nr)
+		return -EIO;
+	if (!zero_copy || (!maio_refs && !pp_refs))
+		steal_in = 0;
+
+	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, remaining);
+	ret = security_socket_sendmsg(sock, &msg, remaining);
+	if (unlikely(ret))
+		return ret;
+	ret = io_opaque_udp_send_bvec(d->store, sock->sk, &msg, zero_copy,
+				      maio_refs, pp_refs, bv, nr, steal_in,
+				      &steal_out, copied);
+	if (steal_out) {
+		io_opaque_rx_mark_stolen(d, object, start_off, steal_out);
+		*stolen_any = true;
+	}
+	return ret;
+}
+
+static noinline_for_stack int
+io_opaque_rx_send_dgram_inline(struct io_kiocb *req,
+			       struct io_opaque_store *store,
+			       const struct io_opaque_send_inline *cmd,
+			       struct socket *sock, unsigned int issue_flags)
+{
+	struct io_opaque_rx *d = store->rx;
+	struct io_opaque_rx_object *object;
+	struct sockaddr_in dst = {
+		.sin_family = AF_INET,
+		.sin_addr.s_addr = cmd->dst_addr,
+		.sin_port = cmd->dst_port,
+	};
+	bool steal_last = !!(cmd->send_flags & IORING_OPAQUE_SEND_LAST);
+	bool stolen_any = false, copied = false, consumed = false;
+	int ret;
+
+	if (unlikely(!sock || sock->type != SOCK_DGRAM ||
+		     sock->sk->sk_family != AF_INET ||
+		     sock->sk->sk_protocol != IPPROTO_UDP ||
+		     sock->sk->sk_prot != sock->sk->sk_prot_creator)) {
+		ret = -EOPNOTSUPP;
+		goto fail;
+	}
+	object = io_opaque_rx_lookup(d, cmd->handle);
+	if (unlikely(!object)) {
+		ret = -ESTALE;
+		goto fail;
+	}
+	if (unlikely(cmd->offset > object->length ||
+		     cmd->length > object->length - cmd->offset)) {
+		ret = -ERANGE;
+		goto fail;
+	}
+	ret = io_opaque_rx_send_dgram_xmit(store, object, sock, &dst,
+					   cmd->offset, cmd->length,
+					   cmd->msg_flags, steal_last,
+					   issue_flags, &stolen_any, &copied);
+	if (ret > 0 && copied)
+		io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+	if (stolen_any) {
+		object->published = false;
+		consumed = true;
+	}
+	if (likely(ret == cmd->length)) {
+		if (steal_last || consumed) {
+			object->published = false;
+			io_opaque_rx_object_put_fast(d, object);
+			d->freed_objects++;
+			consumed = true;
+			if (unlikely(d->parked_idle) && !d->closing && !d->error)
+				io_opaque_rx_kick(d);
+		}
+		if (unlikely(d->error && !d->closing))
+			io_opaque_rx_stop(d->store);
+		io_req_set_res32(req, ret,
+				 consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0,
+				 0, 0);
+		return IOU_COMPLETE;
+	}
+	if (((ret > 0 && ret < cmd->length) ||
+	     (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK))) &&
+	    !(req->flags & REQ_F_NOWAIT)) {
+		struct io_opaque_rx_cmd *rcmd;
+
+		if (!steal_last && !consumed && ret == -EAGAIN)
+			return -EAGAIN;
+		rcmd = io_opaque_rx_send_promote(req, store, cmd);
+		if (!IS_ERR(rcmd)) {
+			if (steal_last || consumed) {
+				object->published = false;
+				rcmd->tx_object = object;
+				rcmd->op.consumed = true;
+			}
+			if (ret > 0)
+				rcmd->op.progress = ret;
+			return -EAGAIN;
+		}
+		if (ret < 0)
+			ret = PTR_ERR(rcmd);
+	}
+	if (ret == 0)
+		ret = -EIO;
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	if (consumed || (steal_last && ret > 0)) {
+		object->published = false;
+		io_opaque_rx_object_put_fast(d, object);
+		d->freed_objects++;
+		consumed = true;
+		if (unlikely(d->parked_idle) && !d->closing && !d->error)
+			io_opaque_rx_kick(d);
+	}
+fail:
+	if (d->error && !d->closing)
+		io_opaque_rx_stop(d->store);
+	req_set_fail(req);
+	io_req_set_res32(req, ret, consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0,
+			 0, 0);
+	return IOU_COMPLETE;
+}
+
+static noinline_for_stack int
+io_opaque_rx_send_dgram(struct io_kiocb *req, unsigned int issue_flags)
+{
+	struct io_opaque_rx_cmd *cmd = req->async_data;
+	struct io_opaque_rx *d = cmd->op.store->rx;
+	struct socket *sock = sock_from_file(req->file);
+	struct io_opaque_rx_object *object;
+	bool steal_last = !!(cmd->op.send_flags & IORING_OPAQUE_SEND_LAST);
+	bool stolen_any = false, copied = false;
+	u64 start_off;
+	u32 remaining;
+	int ret;
+
+	if (unlikely(!sock || sock->type != SOCK_DGRAM ||
+		     sock->sk->sk_family != AF_INET ||
+		     sock->sk->sk_protocol != IPPROTO_UDP ||
+		     sock->sk->sk_prot != sock->sk->sk_prot_creator)) {
+		ret = -EOPNOTSUPP;
+		goto finish;
+	}
+	object = cmd->tx_object ?: io_opaque_rx_lookup(d, cmd->op.handle);
+	if (unlikely(!object)) {
+		ret = -ESTALE;
+		goto finish;
+	}
+	if (unlikely(cmd->op.offset > object->length ||
+		     cmd->op.length > object->length - cmd->op.offset)) {
+		ret = -ERANGE;
+		goto finish;
+	}
+	start_off = cmd->op.offset + cmd->op.progress;
+	remaining = cmd->op.total_length - cmd->op.progress;
+	ret = io_opaque_rx_send_dgram_xmit(cmd->op.store, object, sock,
+					   &cmd->op.destination, start_off,
+					   remaining, cmd->op.msg_flags,
+					   steal_last, issue_flags,
+					   &stolen_any, &copied);
+	if (ret > 0 && copied)
+		io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+	if (stolen_any && !cmd->tx_object) {
+		object->published = false;
+		cmd->tx_object = object;
+		cmd->op.consumed = true;
+	}
+	if (ret > 0) {
+		if (steal_last && !cmd->tx_object) {
+			object->published = false;
+			cmd->tx_object = object;
+			cmd->op.consumed = true;
+		}
+		cmd->op.progress += ret;
+		if (cmd->op.progress < cmd->op.total_length &&
+		    !(req->flags & REQ_F_NOWAIT))
+			return -EAGAIN;
+	} else if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK) &&
+		   !(req->flags & REQ_F_NOWAIT)) {
+		if (steal_last && !cmd->tx_object) {
+			object->published = false;
+			cmd->tx_object = object;
+			cmd->op.consumed = true;
+		}
+		return -EAGAIN;
+	} else if (ret == 0) {
+		ret = -EIO;
+	}
+finish:
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	if (ret < 0 || (cmd->op.progress && cmd->op.progress < cmd->op.total_length))
+		req_set_fail(req);
+	if (cmd->op.progress)
+		ret = cmd->op.progress;
+	io_opaque_rx_tx_object_put(d, cmd);
+	if (d->error && !d->closing)
+		io_opaque_rx_stop(d->store);
+	io_req_set_res32(req, ret,
+			 cmd->op.consumed ? IORING_CQE_F_OPAQUE_CONSUMED : 0,
+			 0, 0);
+	return IOU_COMPLETE;
+}
+
 int io_opaque_rx_send_inline_issue(struct io_kiocb *req,
 				   struct io_opaque_store *store,
 				   const struct io_opaque_send_inline *cmd,
@@ -3268,6 +4035,9 @@ int io_opaque_rx_send_inline_issue(struct io_kiocb *req,
 		ret = d->error ?: -ESHUTDOWN;
 		goto fail;
 	}
+	if (unlikely(cmd->send_flags & IORING_OPAQUE_SEND_DATAGRAM))
+		return io_opaque_rx_send_dgram_inline(req, store, cmd, sock,
+						      issue_flags);
 	if (unlikely(!sock || sock->type != SOCK_STREAM ||
 		     sock->sk->sk_protocol != IPPROTO_TCP)) {
 		ret = -EOPNOTSUPP;
@@ -3453,6 +4223,8 @@ static int __io_opaque_rx_send(struct io_kiocb *req, unsigned int issue_flags,
 		ret = d->error ?: (d->closing ? -ESHUTDOWN : -ECANCELED);
 		goto finish;
 	}
+	if (unlikely(cmd->op.send_flags & IORING_OPAQUE_SEND_DATAGRAM))
+		return io_opaque_rx_send_dgram(req, issue_flags);
 	if (!sock || sock->type != SOCK_STREAM || sock->sk->sk_protocol != IPPROTO_TCP) {
 		ret = -EOPNOTSUPP;
 		goto finish;

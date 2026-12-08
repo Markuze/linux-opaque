@@ -1898,6 +1898,18 @@ void udp_skb_destructor(struct sock *sk, struct sk_buff *skb)
 	udp_rmem_release(sk, udp_skb_truesize(skb), 1, false);
 }
 
+/* Note: called with reader_queue.lock held. */
+void udp_rmem_release_batch(struct sock *sk, struct sk_buff_head *list)
+{
+	struct sk_buff *skb;
+	unsigned int total = 0;
+
+	skb_queue_walk(list, skb)
+		total += udp_skb_truesize(skb);
+	if (total)
+		udp_rmem_release(sk, total, 1, false);
+}
+
 /* as above, but the caller held the rx queue lock, too */
 static void udp_skb_dtor_locked(struct sock *sk, struct sk_buff *skb)
 {

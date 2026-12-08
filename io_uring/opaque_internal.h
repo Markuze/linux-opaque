@@ -1351,5 +1351,10 @@ int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
 			    struct msghdr *msg, bool zero_copy, bool maio_refs,
 			    bool pp_refs, const struct bio_vec *steal_base,
 			    u32 steal_nr, u32 steal_in, u32 *steal_out);
+int io_opaque_udp_send_bvec(struct io_opaque_store *store, struct sock *sk,
+			    struct msghdr *msg, bool zero_copy, bool maio_refs,
+			    bool pp_refs, const struct bio_vec *steal_base,
+			    u32 steal_nr, u32 steal_in, u32 *steal_out,
+			    bool *copied);
 
 #endif

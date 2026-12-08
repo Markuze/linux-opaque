@@ -1247,7 +1247,12 @@ alloc_new_skb:
 			if (WARN_ON_ONCE(copy > msg->msg_iter.count))
 				goto error;
 
-			err = skb_splice_from_iter(skb, &msg->msg_iter, copy);
+			if (msg->sg_from_iter)
+				err = msg->sg_from_iter(skb, &msg->msg_iter,
+							copy);
+			else
+				err = skb_splice_from_iter(skb, &msg->msg_iter,
+							   copy);
 			if (err < 0)
 				goto error;
 			copy = err;

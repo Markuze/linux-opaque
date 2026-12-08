@@ -328,6 +328,8 @@ int io_zcrx_kmem_init_area(struct io_zcrx_area *area)
 		return -ENOMEM;
 	/* From here io_zcrx_kmem_free_area() frees what is allocated. */
 	area->kmem = kmem;
+	spin_lock_init(&kmem->mmap_lock);
+	seqcount_spinlock_init(&kmem->mmap_seq, &kmem->mmap_lock);
 #if IS_ENABLED(CONFIG_IO_URING_ZCRX_MAIO_DIAG)
 	kmem->diag = area->ifq->diag;
 #endif
@@ -491,19 +493,76 @@ void io_zcrx_kmem_free_area(struct io_zcrx_area *area)
 }
 
 #ifdef CONFIG_MMU
+static void io_zcrx_maio_vm_track_add(struct io_zcrx_kmem *kmem,
+				      struct vm_area_struct *vma)
+{
+	spin_lock(&kmem->mmap_lock);
+	write_seqcount_begin(&kmem->mmap_seq);
+	if (!kmem->mmap_vmas) {
+		kmem->mmap_mm = vma->vm_mm;
+		kmem->mmap_start = vma->vm_start;
+		kmem->mmap_end = vma->vm_end;
+	} else {
+		kmem->mmap_mm = NULL;
+	}
+	kmem->mmap_vmas++;
+	write_seqcount_end(&kmem->mmap_seq);
+	spin_unlock(&kmem->mmap_lock);
+}
+
+static void io_zcrx_maio_vm_track_del(struct io_zcrx_kmem *kmem,
+				      struct vm_area_struct *vma)
+{
+	spin_lock(&kmem->mmap_lock);
+	write_seqcount_begin(&kmem->mmap_seq);
+	if (kmem->mmap_vmas)
+		kmem->mmap_vmas--;
+	if (!kmem->mmap_vmas) {
+		kmem->mmap_mm = NULL;
+		kmem->mmap_start = 0;
+		kmem->mmap_end = 0;
+	} else if (kmem->mmap_mm == vma->vm_mm &&
+		   kmem->mmap_start == vma->vm_start &&
+		   kmem->mmap_end == vma->vm_end) {
+		kmem->mmap_mm = NULL;
+	}
+	write_seqcount_end(&kmem->mmap_seq);
+	spin_unlock(&kmem->mmap_lock);
+}
+
 static void io_zcrx_maio_vm_open(struct vm_area_struct *vma)
 {
 	struct io_zcrx_ifq *ifq = vma->vm_private_data;
 
 	zcrx_diag_do(zcrx_diag_ptr(ifq), BIND_GET, refcount_inc(&ifq->refs));
 	zcrx_diag_do(zcrx_diag_ptr(ifq), BIND_USER_GET, refcount_inc(&ifq->maio_users));
+	io_zcrx_maio_vm_track_add(ifq->areas[0]->kmem, vma);
 }
 
 static void io_zcrx_maio_vm_close(struct vm_area_struct *vma)
 {
 	struct io_zcrx_ifq *ifq = vma->vm_private_data;
 
+	io_zcrx_maio_vm_track_del(ifq->areas[0]->kmem, vma);
 	io_zcrx_maio_put(ifq);
+}
+
+static int io_zcrx_maio_vm_mremap(struct vm_area_struct *vma)
+{
+	struct io_zcrx_ifq *ifq = vma->vm_private_data;
+	struct io_zcrx_kmem *kmem = ifq->areas[0]->kmem;
+
+	spin_lock(&kmem->mmap_lock);
+	write_seqcount_begin(&kmem->mmap_seq);
+	if (kmem->mmap_vmas == 1 && kmem->mmap_mm == vma->vm_mm) {
+		kmem->mmap_start = vma->vm_start;
+		kmem->mmap_end = vma->vm_end;
+	} else {
+		kmem->mmap_mm = NULL;
+	}
+	write_seqcount_end(&kmem->mmap_seq);
+	spin_unlock(&kmem->mmap_lock);
+	return 0;
 }
 
 static vm_fault_t io_zcrx_maio_fault(struct vm_fault *vmf)
@@ -550,11 +609,47 @@ static vm_fault_t io_zcrx_maio_huge_fault(struct vm_fault *vmf,
 static const struct vm_operations_struct io_zcrx_maio_vm_ops = {
 	.open		= io_zcrx_maio_vm_open,
 	.close		= io_zcrx_maio_vm_close,
+	.mremap		= io_zcrx_maio_vm_mremap,
 	.fault		= io_zcrx_maio_fault,
 #ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
 	.huge_fault	= io_zcrx_maio_huge_fault,
 #endif
 };
+
+int io_zcrx_maio_check_user_range(struct io_zcrx_ifq *ifq, unsigned long addr,
+				  size_t len)
+{
+	struct io_zcrx_kmem *kmem = ifq->areas[0]->kmem;
+	struct mm_struct *mm = current->mm, *mmap_mm;
+	struct vm_area_struct *vma;
+	unsigned long start, vend, end;
+	unsigned int seq;
+	u32 vmas;
+	int ret = 0;
+
+	if (check_add_overflow(addr, len, &end))
+		return -EFAULT;
+	do {
+		seq = read_seqcount_begin(&kmem->mmap_seq);
+		vmas = kmem->mmap_vmas;
+		mmap_mm = kmem->mmap_mm;
+		start = kmem->mmap_start;
+		vend = kmem->mmap_end;
+	} while (read_seqcount_retry(&kmem->mmap_seq, seq));
+
+	if (!vmas)
+		return 0;
+	if (likely(vmas == 1 && mmap_mm == mm && (end <= start || addr >= vend)))
+		return 0;
+	if (!mm)
+		return -EFAULT;
+	mmap_read_lock(mm);
+	vma = find_vma_intersection(mm, addr, end);
+	if (vma && vma->vm_ops == &io_zcrx_maio_vm_ops)
+		ret = -EINVAL;
+	mmap_read_unlock(mm);
+	return ret;
+}
 
 int io_zcrx_maio_mmap(struct io_ring_ctx *ctx, unsigned int id,
 		      struct vm_area_struct *vma)
@@ -587,9 +682,16 @@ int io_zcrx_maio_mmap(struct io_ring_ctx *ctx, unsigned int id,
 	vma->vm_pgoff = 0;
 	vma->vm_private_data = ifq;
 	vma->vm_ops = &io_zcrx_maio_vm_ops;
+	io_zcrx_maio_vm_track_add(ifq->areas[0]->kmem, vma);
 	return 0;
 }
 #else
+int io_zcrx_maio_check_user_range(struct io_zcrx_ifq *ifq, unsigned long addr,
+				  size_t len)
+{
+	return 0;
+}
+
 int io_zcrx_maio_mmap(struct io_ring_ctx *ctx, unsigned int id,
 		      struct vm_area_struct *vma)
 {

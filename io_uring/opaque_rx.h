@@ -53,6 +53,7 @@ struct io_opaque_rx_object {
 	u32 nr;
 	bool published;
 	bool has_writable;
+	u16 gso_size;
 };
 
 struct io_opaque_rx_stream;
@@ -132,6 +133,7 @@ struct io_opaque_rx_stream {
 	bool eof;
 	bool drained;
 	bool closed;
+	bool datagram;
 };
 
 struct io_opaque_rx {

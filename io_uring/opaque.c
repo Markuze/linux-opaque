@@ -9935,28 +9935,31 @@ int io_opaque_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 			req->flags |= REQ_F_NOWAIT;
 		return 0;
 	}
-	if (reg && send_flags == (IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_DATAGRAM) &&
-	    store->chunk_pool) {
+	if (reg && (send_flags & IORING_OPAQUE_SEND_DATAGRAM) &&
+	    !(send_flags & IORING_OPAQUE_SEND_VECTOR) && store->chunk_pool) {
 		u64 handle = READ_ONCE(sqe->addr);
 		u64 offset = READ_ONCE(sqe->off);
 		u32 length = READ_ONCE(sqe->len);
 		void __user *uaddr = u64_to_user_ptr(READ_ONCE(sqe->addr3));
-		struct sockaddr_in dst;
+		struct sockaddr_in dst = {};
 		struct io_opaque_send_inline *cmd;
 
-		if (unlikely(offset || !uaddr || !handle || length > 65507 ||
-			     (msg_flags & MSG_MORE)))
+		if (unlikely(!handle || length > 65507 ||
+			     (msg_flags & MSG_MORE) ||
+			     check_add_overflow(offset, (u64)length, &end)))
 			return -EINVAL;
 		if (unlikely(READ_ONCE(store->dead)))
 			return -ESHUTDOWN;
-		if (unlikely(copy_from_user(&dst, uaddr, sizeof(dst))))
-			return -EFAULT;
-		if (unlikely(dst.sin_family != AF_INET || !dst.sin_port))
-			return -EINVAL;
+		if (uaddr) {
+			if (unlikely(copy_from_user(&dst, uaddr, sizeof(dst))))
+				return -EFAULT;
+			if (unlikely(dst.sin_family != AF_INET || !dst.sin_port))
+				return -EINVAL;
+		}
 		BUILD_BUG_ON(sizeof(*cmd) > sizeof(req->cmd));
 		cmd = io_kiocb_to_cmd(req, struct io_opaque_send_inline);
 		cmd->handle = handle;
-		cmd->offset = 0;
+		cmd->offset = offset;
 		cmd->store_id = id;
 		cmd->length = length;
 		cmd->msg_flags = msg_flags;
@@ -10006,17 +10009,22 @@ int io_opaque_send_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	if (op->msg_flags & MSG_DONTWAIT)
 		req->flags |= REQ_F_NOWAIT;
 	if (send_flags & IORING_OPAQUE_SEND_DATAGRAM) {
-		struct sockaddr_in dst;
+		if ((send_flags & IORING_OPAQUE_SEND_VECTOR) || !op->handle ||
+		    op->length > 65507 || (msg_flags & MSG_MORE) ||
+		    check_add_overflow(op->offset, (u64)op->length, &end))
+			return -EINVAL;
+		if (op->addr) {
+			struct sockaddr_in dst;
 
-		if (send_flags != (IORING_OPAQUE_SEND_LAST | IORING_OPAQUE_SEND_DATAGRAM) ||
-		    op->offset || !op->addr || !op->handle || op->length > 65507 ||
-		    (msg_flags & MSG_MORE))
-			return -EINVAL;
-		if (copy_from_user(&dst, op->addr, sizeof(dst)))
-			return -EFAULT;
-		op->destination = dst;
-		if (op->destination.sin_family != AF_INET || !op->destination.sin_port)
-			return -EINVAL;
+			if (copy_from_user(&dst, op->addr, sizeof(dst)))
+				return -EFAULT;
+			op->destination = dst;
+			if (op->destination.sin_family != AF_INET ||
+			    !op->destination.sin_port)
+				return -EINVAL;
+		} else {
+			memset(&op->destination, 0, sizeof(op->destination));
+		}
 		op->addr = NULL;
 		op->total_length = op->length;
 		op->resolved = true;
@@ -11805,8 +11813,12 @@ static int io_opaque_sg_from_iter_data(struct sk_buff *skb,
 		skb->data_len += added;
 		skb->len += added;
 		skb->truesize += truesize;
-		from->iov_offset += added;
-		from->count -= added;
+		if (unlikely(iov_iter_is_bvec(from))) {
+			iov_iter_advance(from, added);
+		} else {
+			from->iov_offset += added;
+			from->count -= added;
+		}
 		mub->data_pos = pos;
 		return ret;
 	}
@@ -12184,6 +12196,240 @@ int io_opaque_tcp_send_bvec(struct io_opaque_store *store, struct sock *sk,
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_PAGE_POOL)
+static bool io_opaque_udp_can_pp_recycle(struct io_opaque_store *store,
+					 const struct iov_iter *iter,
+					 bool maio_refs, bool pp_refs)
+{
+	const struct bio_vec *bv = iter->bvec;
+	size_t skip = iter->iov_offset, rem = iter->count;
+	unsigned long seg;
+
+	if (IS_ENABLED(CONFIG_HIGHMEM) || !iov_iter_is_bvec(iter) || !rem)
+		return false;
+	if (maio_refs) {
+		struct io_zcrx_ifq *maio = store->maio;
+
+		if (!maio || !maio->nr_areas || !maio->areas[0]->kmem)
+			return false;
+		io_zcrx_kmem_mark_rx(maio->areas[0]->kmem);
+		if (unlikely(io_zcrx_kmem_has_managed_tx(maio->areas[0]->kmem)))
+			return false;
+	} else if (!pp_refs) {
+		return false;
+	}
+	for (seg = 0; seg < iter->nr_segs && rem; seg++, skip = 0) {
+		size_t boff = bv[seg].bv_offset + skip;
+		size_t blen = min(bv[seg].bv_len - skip, rem);
+		struct folio *folio;
+		netmem_ref netmem;
+		size_t pos;
+
+		if (!blen)
+			continue;
+		folio = page_folio(bv[seg].bv_page);
+		pos = ((size_t)folio_page_idx(folio, bv[seg].bv_page) << PAGE_SHIFT) +
+		      boff;
+		if (unlikely(pos + blen > folio_size(folio)))
+			return false;
+		netmem = page_to_netmem(&folio->page);
+		if (unlikely(!page_pool_page_is_pp(&folio->page) ||
+			     !netmem_get_pp(netmem)))
+			return false;
+		rem -= blen;
+	}
+	return !rem;
+}
+
+static int io_opaque_sg_from_iter_pp_recycle(struct sk_buff *skb,
+					     struct iov_iter *from,
+					     size_t length)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	struct msghdr *msg = container_of(from, struct msghdr, msg_iter);
+	struct io_opaque_msg_ubuf *mub = NULL;
+	unsigned int limit = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+	unsigned int nr = shinfo->nr_frags;
+	const struct bio_vec *bv = from->bvec;
+	unsigned long segs = from->nr_segs;
+	size_t skip = from->iov_offset;
+	size_t left = min(from->count, length), copied = 0;
+	skb_frag_t *last = nr ? &shinfo->frags[nr - 1] : NULL;
+	int ret = 0;
+
+	if (unlikely(!iov_iter_is_bvec(from)))
+		return -EIO;
+	if (unlikely(nr && !skb->pp_recycle))
+		return skb_splice_from_iter(skb, from, length);
+	if (msg->msg_ubuf && msg->msg_ubuf->type == UBUF_TYPE_IO_OPAQUE_MSG)
+		mub = container_of(msg->msg_ubuf, struct io_opaque_msg_ubuf,
+				   uarg);
+
+	while (left) {
+		struct folio *folio;
+		struct page *page;
+		size_t off, part;
+
+		if (unlikely(!segs)) {
+			ret = -EFAULT;
+			break;
+		}
+		part = min(bv->bv_len - skip, left);
+		if (unlikely(!part)) {
+			bv++;
+			segs--;
+			skip = 0;
+			continue;
+		}
+		folio = page_folio(bv->bv_page);
+		page = &folio->page;
+		off = ((size_t)folio_page_idx(folio, bv->bv_page) << PAGE_SHIFT) +
+		      bv->bv_offset + skip;
+
+		if (last && skb_frag_page(last) == page &&
+		    skb_frag_off(last) + skb_frag_size(last) == off) {
+			skb_frag_size_add(last, part);
+		} else {
+			bool stolen = false;
+
+			if (unlikely(nr >= limit)) {
+				ret = -EMSGSIZE;
+				break;
+			}
+			if (mub && mub->steal_in &&
+			    skip + part == bv->bv_len &&
+			    bv >= mub->steal_base &&
+			    bv < mub->steal_base + mub->steal_nr) {
+				u32 idx = bv - mub->steal_base;
+
+				if ((mub->steal_in & BIT(idx)) &&
+				    !(mub->steal_out & BIT(idx))) {
+					mub->steal_out |= BIT(idx);
+					stolen = true;
+				}
+			}
+			if (!stolen)
+				page_pool_ref_netmem(page_to_netmem(page));
+			last = &shinfo->frags[nr];
+			__skb_fill_page_desc_noacc(shinfo, nr++, page, off,
+						   part);
+			skb->pp_recycle = 1;
+		}
+		if (unlikely(skb->ip_summed == CHECKSUM_NONE)) {
+			struct page *cp = page + (off >> PAGE_SHIFT);
+			size_t coff = off & (PAGE_SIZE - 1);
+			size_t crem = part;
+			unsigned int csum_off = skb->len + copied;
+
+			while (crem) {
+				size_t cpart = min_t(size_t, PAGE_SIZE - coff,
+						     crem);
+				const char *kaddr = kmap_local_page(cp++);
+				__wsum csum = csum_partial(kaddr + coff,
+							   cpart, 0);
+
+				kunmap_local(kaddr);
+				skb->csum = csum_block_add(skb->csum, csum,
+							   csum_off);
+				csum_off += cpart;
+				crem -= cpart;
+				coff = 0;
+			}
+		}
+		copied += part;
+		left -= part;
+		skip += part;
+		if (skip == bv->bv_len) {
+			bv++;
+			segs--;
+			skip = 0;
+		}
+	}
+	shinfo->nr_frags = nr;
+	from->bvec = bv;
+	from->nr_segs = segs;
+	from->iov_offset = skip;
+	from->count -= copied;
+	skb_len_add(skb, copied);
+	return copied ? (int)copied : ret;
+}
+#endif
+
+int io_opaque_udp_send_bvec(struct io_opaque_store *store, struct sock *sk,
+			    struct msghdr *msg, bool zero_copy, bool maio_refs,
+			    bool pp_refs, const struct bio_vec *steal_base,
+			    u32 steal_nr, u32 steal_in, u32 *steal_out,
+			    bool *copied)
+{
+	struct io_opaque_msg_ubuf mub = {};
+	size_t orig_len = iov_iter_count(&msg->msg_iter);
+	int ret;
+
+	if (steal_out)
+		*steal_out = 0;
+#if IS_ENABLED(CONFIG_PAGE_POOL)
+	if (zero_copy && orig_len && io_opaque_sends_managed(sk) &&
+	    io_opaque_udp_can_pp_recycle(store, &msg->msg_iter,
+					 maio_refs, pp_refs)) {
+		mub.uarg.type = UBUF_TYPE_IO_OPAQUE_MSG;
+		mub.steal_base = steal_base;
+		mub.steal_nr = steal_nr;
+		mub.steal_in = steal_in;
+		mub.steal_out = 0;
+		msg->msg_flags |= MSG_SPLICE_PAGES;
+		if (!(io_opaque_send_ubuf_flags(store) & SKBFL_SHARED_FRAG))
+			msg->msg_flags |= MSG_NO_SHARED_FRAGS;
+		msg->msg_ubuf = &mub.uarg;
+		msg->sg_from_iter = io_opaque_sg_from_iter_pp_recycle;
+		ret = udp_sendmsg_one_named(sk, msg, orig_len, copied);
+		if (steal_out)
+			*steal_out = mub.steal_out;
+		if (trace_sock_send_length_enabled())
+			trace_sock_send_length(sk, ret, 0);
+		return ret;
+	}
+#endif
+	if (zero_copy && orig_len && io_opaque_sends_managed(sk)) {
+		mub.uarg = (struct ubuf_info) {
+			.type = UBUF_TYPE_IO_OPAQUE_MSG,
+			.flags = io_opaque_send_ubuf_flags(store),
+		};
+		mub.pool = READ_ONCE(store->ubuf_pool);
+		mub.steal_base = steal_base;
+		mub.steal_nr = steal_nr;
+		mub.steal_in = steal_in;
+		mub.steal_out = 0;
+		mub.exhausted = false;
+		mub.maio_refs = maio_refs && mub.pool && mub.pool->maio;
+		mub.pp_refs = IS_ENABLED(CONFIG_PAGE_POOL) && !mub.maio_refs &&
+			      mub.pool && pp_refs;
+		msg->msg_flags |= MSG_ZEROCOPY;
+		msg->msg_ubuf = &mub.uarg;
+		msg->sg_from_iter = mub.maio_refs ? io_opaque_sg_from_iter_maio :
+				    mub.pp_refs ? io_opaque_sg_from_iter_pp :
+						  io_opaque_sg_from_iter;
+		ret = udp_sendmsg_one_named(sk, msg, orig_len, copied);
+		if (steal_out)
+			*steal_out = mub.steal_out;
+		if (unlikely(ret == -ENOMEM && mub.exhausted &&
+			     !mub.steal_out &&
+			     iov_iter_count(&msg->msg_iter) == orig_len)) {
+			msg->msg_flags &= ~MSG_ZEROCOPY;
+			msg->msg_flags |= MSG_SPLICE_PAGES;
+			msg->msg_ubuf = NULL;
+			msg->sg_from_iter = NULL;
+			ret = udp_sendmsg_one_named(sk, msg, orig_len, copied);
+		}
+	} else {
+		if (zero_copy && orig_len)
+			msg->msg_flags |= MSG_SPLICE_PAGES;
+		ret = udp_sendmsg_one_named(sk, msg, orig_len, copied);
+	}
+	if (trace_sock_send_length_enabled())
+		trace_sock_send_length(sk, ret, 0);
+	return ret;
+}
+
 /*
  * Join the queue of the destination for an issue, under the ring lock. Returns 0
  * when the request goes on, as the head (@fresh if it has still to take its
@@ -12337,8 +12583,12 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 	struct io_opaque_extent *extent;
 	struct io_opaque_data *data;
 	struct io_opaque_slot *slot;
-	u32 nr = 0, capacity = ARRAY_SIZE(inline_bv);
-	bool copied = false, pp_managed = false;
+	u64 off, pos = 0;
+	u32 nr = 0, done = 0, steal_in = 0, steal_out = 0;
+	u32 capacity = ARRAY_SIZE(inline_bv);
+	bool last = !!(op->send_flags & IORING_OPAQUE_SEND_LAST);
+	bool copied = false, direct_zc = false, maio_refs = false, pp_refs = false;
+	bool zero_copy;
 	int ret;
 
 	io_ring_submit_lock(req->ctx, issue_flags);
@@ -12352,18 +12602,24 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 		ret = -ESHUTDOWN;
 		goto finish;
 	}
-	if (!op->consumed) {
+	if (!op->data) {
 		spin_lock(&op->store->tables);
 		slot = io_opaque_lookup(op->store, op->handle);
 		data = slot ? io_opaque_slot_data(op->store, slot) : NULL;
 		if (!data) {
 			ret = -ESTALE;
-		} else if (!data->datagram || op->length != data->length) {
-			ret = -EINVAL;
+		} else if (data->datagram) {
+			ret = (op->offset || op->length != data->length) ?
+			      -EINVAL : 0;
+		} else if (op->offset > data->length ||
+			   op->length > data->length - op->offset) {
+			ret = -ERANGE;
 		} else {
+			ret = 0;
+		}
+		if (!ret) {
 			op->data = data;
 			refcount_inc(&data->refs);
-			ret = 0;
 		}
 		spin_unlock(&op->store->tables);
 		if (ret)
@@ -12374,102 +12630,138 @@ static int io_opaque_datagram_send(struct io_kiocb *req, unsigned int issue_flag
 		ret = -EIO;
 		goto finish;
 	}
-	if (data->nr > capacity) {
-		if (!req->ctx->opaque_reqs) {
-			ret = -EMSGSIZE;
-			goto finish;
-		}
-		frame_buf = io_opaque_frame_get(req->ctx);
-		if (!frame_buf) {
-			ret = -ENOMEM;
-			goto finish;
-		}
-		bv = frame_buf;
-		capacity = IORING_OPAQUE_FRAME_MAX / sizeof(*bv);
+	if (destination.sin_port) {
+		msg.msg_name = &destination;
+		msg.msg_namelen = sizeof(destination);
 	}
-	for (extent = io_opaque_data_first(data); extent;
-	     extent = io_opaque_data_next(data, extent)) {
-		if (nr == capacity) {
-			ret = -EMSGSIZE;
-			goto finish;
-		}
-		bvec_set_page(&bv[nr++], extent->backing->page, extent->length, extent->offset);
-	}
-	if (!op->consumed) {
-		spin_lock(&op->store->tables);
-		slot = io_opaque_lookup(op->store, op->handle);
-		if (!slot || io_opaque_slot_data(op->store, slot) != data) {
-			ret = -ESTALE;
-		} else {
-			io_opaque_detach(op->store, slot);
-			refcount_dec(&data->refs); /* request keeps its pin */
-			op->consumed = true;
-			ret = 0;
-		}
-		spin_unlock(&op->store->tables);
-		if (ret)
-			goto finish;
-	}
-	msg.msg_name = &destination;
-	msg.msg_namelen = sizeof(destination);
 	msg.msg_flags = MSG_NOSIGNAL | op->msg_flags;
+	if (issue_flags & IO_URING_F_NONBLOCK)
+		msg.msg_flags |= MSG_DONTWAIT;
+
 	ubuf_pool = READ_ONCE(op->store->ubuf_pool);
-	if (!(READ_ONCE(op->store->send_ubuf_flags) & SKBFL_SHARED_FRAG)) {
-		if (IS_ENABLED(CONFIG_PAGE_POOL) && !op->store->maio &&
-		    data->pp_pooled && ubuf_pool &&
-		    io_opaque_sends_managed(sock->sk)) {
+	if (!last && !op->progress && op->length && ubuf_pool &&
+	    data->tx_nr_frags > 0 && io_opaque_sends_managed(sock->sk) &&
+	    !((data->tx_inline_uarg.uarg.flags ^
+	       io_opaque_send_ubuf_flags(op->store)) & SKBFL_SHARED_FRAG)) {
+		unsigned int max_frags =
+			READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+
+		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, data->tx_frags,
+			      data->tx_nr_frags, op->offset + op->length);
+		if (op->offset)
+			iov_iter_advance(&msg.msg_iter, op->offset);
+		if (data->tx_nr_frags == 1 ||
+		    iov_iter_npages(&msg.msg_iter, max_frags + 1) <= max_frags) {
 			mub.uarg = (struct ubuf_info) {
 				.type = UBUF_TYPE_IO_OPAQUE_MSG,
 				.flags = io_opaque_send_ubuf_flags(op->store),
 			};
-			mub.pool = ubuf_pool;
-			mub.steal_base = bv;
-			mub.steal_nr = nr;
-			mub.steal_in = io_opaque_data_steal_mask_from(
-				data, io_opaque_data_first(data), nr,
-				IO_OPAQUE_REF_PP);
-			mub.steal_out = 0;
-			mub.exhausted = false;
-			mub.maio_refs = false;
-			mub.pp_refs = true;
+			mub.data_uarg = io_opaque_data_pick_uarg(data, sock->sk);
+			mub.data = data;
+			mub.data_pos = op->offset;
+			mub.direct_data = true;
 			msg.msg_flags |= MSG_ZEROCOPY;
 			msg.msg_ubuf = &mub.uarg;
-			msg.sg_from_iter = io_opaque_sg_from_iter_pp;
-			pp_managed = true;
-		} else {
-			msg.msg_flags |= MSG_SPLICE_PAGES;
+			msg.sg_from_iter = io_opaque_sg_from_iter_data;
+			direct_zc = true;
 		}
 	}
-	if (issue_flags & IO_URING_F_NONBLOCK)
-		msg.msg_flags |= MSG_DONTWAIT;
-	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, op->length);
-	if (op->progress)
-		iov_iter_advance(&msg.msg_iter, op->progress);
+
+	if (!direct_zc) {
+		if (data->nr > capacity) {
+			if (!req->ctx->opaque_reqs) {
+				ret = -EMSGSIZE;
+				goto finish;
+			}
+			frame_buf = io_opaque_frame_get(req->ctx);
+			if (!frame_buf) {
+				ret = -ENOMEM;
+				goto finish;
+			}
+			bv = frame_buf;
+			capacity = IORING_OPAQUE_FRAME_MAX / sizeof(*bv);
+		}
+		off = op->offset;
+		for (extent = io_opaque_data_first(data);
+		     extent && done < op->length;
+		     extent = io_opaque_data_next(data, extent)) {
+			u32 start, bytes;
+
+			if (off >= pos + extent->length) {
+				pos += extent->length;
+				continue;
+			}
+			if (nr == capacity) {
+				ret = -EMSGSIZE;
+				goto finish;
+			}
+			start = off - pos;
+			bytes = min(op->length - done, extent->length - start);
+			bvec_set_page(&bv[nr++], extent->backing->page, bytes,
+				      extent->offset + start);
+			done += bytes;
+			off += bytes;
+			pos += extent->length;
+		}
+		if (done != op->length) {
+			ret = -EIO;
+			goto finish;
+		}
+		if (last && !op->consumed) {
+			spin_lock(&op->store->tables);
+			slot = io_opaque_lookup(op->store, op->handle);
+			if (!slot || io_opaque_slot_data(op->store, slot) != data) {
+				ret = -ESTALE;
+			} else {
+				io_opaque_detach(op->store, slot);
+				refcount_dec(&data->refs); /* request keeps its pin */
+				op->consumed = true;
+				ret = 0;
+			}
+			spin_unlock(&op->store->tables);
+			if (ret)
+				goto finish;
+		}
+		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr, op->length);
+		if (op->progress)
+			iov_iter_advance(&msg.msg_iter, op->progress);
+		zero_copy = !!op->length;
+		maio_refs = zero_copy && op->store->maio && data->maio_pooled &&
+			    ubuf_pool && ubuf_pool->maio;
+		pp_refs = zero_copy && IS_ENABLED(CONFIG_PAGE_POOL) &&
+			  !op->store->maio && data->pp_pooled && ubuf_pool;
+		if (last && !op->offset && !op->progress &&
+		    op->length == data->length && (maio_refs || pp_refs)) {
+			enum io_opaque_ref ref_kind = maio_refs ?
+				IO_OPAQUE_REF_MAIO : IO_OPAQUE_REF_PP;
+
+			steal_in = io_opaque_data_steal_mask_from(data,
+								  io_opaque_data_first(data),
+								  nr, ref_kind);
+		}
+	}
 	io_ring_submit_unlock(req->ctx, issue_flags);
 	ret = op->progress ? 0 : io_opaque_send_security(sock, &msg, op);
 	if (!ret) {
-		ret = udp_sendmsg_one_named(sock->sk, &msg,
-					    op->length - op->progress, &copied);
-		if (pp_managed && mub.steal_out)
-			io_opaque_data_apply_steal_from(data,
-							io_opaque_data_first(data),
-							nr, mub.steal_out);
-		if (ret == -ENOMEM && pp_managed && mub.exhausted &&
-		    !mub.steal_out) {
-			msg.msg_flags &= ~MSG_ZEROCOPY;
-			msg.msg_flags |= MSG_SPLICE_PAGES;
-			msg.msg_ubuf = NULL;
-			msg.sg_from_iter = NULL;
-			iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nr,
-				      op->length);
-			if (op->progress)
-				iov_iter_advance(&msg.msg_iter, op->progress);
+		if (direct_zc) {
 			ret = udp_sendmsg_one_named(sock->sk, &msg,
 						    op->length - op->progress,
 						    &copied);
+			if (trace_sock_send_length_enabled())
+				trace_sock_send_length(sock->sk, ret, 0);
+		} else {
+			ret = io_opaque_udp_send_bvec(op->store, sock->sk, &msg,
+						      zero_copy, maio_refs,
+						      pp_refs, bv, nr, steal_in,
+						      &steal_out, &copied);
+			if (steal_out)
+				io_opaque_data_apply_steal_from(data,
+								io_opaque_data_first(data),
+								nr, steal_out);
 		}
-		if (trace_sock_send_length_enabled())
-			trace_sock_send_length(sock->sk, ret, 0);
+		if (unlikely(op->store->maio && data->mapped && !msg.msg_ubuf &&
+			     !copied && ret > 0))
+			WRITE_ONCE(data->sent, true);
 	}
 	io_ring_submit_lock(req->ctx, issue_flags);
 	if (frame_buf) {
@@ -12641,7 +12933,8 @@ static noinline struct io_opaque_req *
 io_opaque_datagram_send_promote(struct io_kiocb *req,
 				struct io_opaque_registration *reg,
 				const struct io_opaque_send_inline *cmd,
-				struct io_opaque_data *data, u32 progress)
+				struct io_opaque_data *data, u32 progress,
+				bool consumed)
 {
 	struct io_opaque_req *op = io_opaque_send_promote(req, reg, cmd);
 
@@ -12654,10 +12947,232 @@ io_opaque_datagram_send_promote(struct io_kiocb *req,
 	};
 	if (data) {
 		op->data = data;
-		op->consumed = true;
+		op->consumed = consumed;
 		op->progress = progress;
 	}
 	return op;
+}
+
+static noinline_for_stack int
+io_opaque_datagram_send_reuse_inline(struct io_kiocb *req,
+				     struct io_opaque_send_inline *cmd,
+				     unsigned int issue_flags)
+{
+	struct socket *sock = sock_from_file(req->file);
+	struct sockaddr_in destination = {
+		.sin_family = AF_INET,
+		.sin_addr.s_addr = cmd->dst_addr,
+		.sin_port = cmd->dst_port,
+	};
+	struct io_opaque_registration *reg;
+	struct io_opaque_store *store;
+	struct io_opaque_data *data;
+	struct io_opaque_msg_ubuf mub;
+	struct msghdr msg __uninitialized;
+	struct page *copy_page = NULL;
+	struct kvec kv;
+	u32 copy_max, copy_off = 0;
+	bool copied = false, can_copy = false;
+	int ret;
+
+	io_ring_submit_lock(req->ctx, issue_flags);
+	reg = io_opaque_reg_peek(req->ctx, cmd->store_id);
+	if (unlikely(!reg)) {
+		ret = -ENXIO;
+		goto fail_unlock;
+	}
+	store = reg->store;
+	if (unlikely(!sock || sock->type != SOCK_DGRAM ||
+		     sock->sk->sk_family != AF_INET ||
+		     sock->sk->sk_protocol != IPPROTO_UDP ||
+		     sock->sk->sk_prot != sock->sk->sk_prot_creator)) {
+		ret = -EOPNOTSUPP;
+		goto fail_unlock;
+	}
+	if (unlikely(READ_ONCE(store->dead))) {
+		ret = -ESHUTDOWN;
+		goto fail_unlock;
+	}
+	if (unlikely((issue_flags & IO_URING_F_UNLOCKED) ||
+		     !store->chunk_pool ||
+		     refcount_read(&store->users) != 1 ||
+		     atomic_read(&store->bg_writers) ||
+		     (READ_ONCE(store->policy.flags) &
+		      IORING_OPAQUE_POLICY_F_AUTO_COMPACT)))
+		goto promote;
+
+	data = io_opaque_lookup_data_unlocked(store, cmd->handle);
+	if (unlikely(!data)) {
+		ret = -ESTALE;
+		goto fail_unlock;
+	}
+	if (unlikely(data->datagram)) {
+		if (cmd->offset || cmd->length != data->length) {
+			ret = -EINVAL;
+			goto fail_unlock;
+		}
+	} else if (unlikely(cmd->offset > data->length ||
+			    cmd->length > data->length - cmd->offset)) {
+		ret = -ERANGE;
+		goto fail_unlock;
+	}
+	if (unlikely(!data->chain_validated && io_opaque_chain_check(data))) {
+		ret = -EIO;
+		goto fail_unlock;
+	}
+
+	msg.msg_name = cmd->dst_port ? &destination : NULL;
+	msg.msg_namelen = cmd->dst_port ? sizeof(destination) : 0;
+	msg.msg_inq = 0;
+	msg.msg_control = NULL;
+	msg.msg_control_is_user = false;
+	msg.msg_get_inq = false;
+	msg.msg_controllen = 0;
+	msg.msg_flags = MSG_NOSIGNAL | cmd->msg_flags |
+			((issue_flags & IO_URING_F_NONBLOCK) ? MSG_DONTWAIT : 0);
+	msg.msg_ubuf = NULL;
+	msg.sg_from_iter = NULL;
+
+	if (unlikely(!cmd->length)) {
+		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, NULL, 0, 0);
+	} else {
+		copy_max = READ_ONCE(io_opaque_send_copy_max);
+		if (copy_max && cmd->length <= copy_max) {
+			if (data->tx_cache_built) {
+				if (data->tx_nr_frags == 1 &&
+				    !PageHighMem(data->tx_frags[0].bv_page)) {
+					copy_page = data->tx_frags[0].bv_page;
+					copy_off = data->tx_frags[0].bv_offset;
+				}
+			} else if (data->nr == 1) {
+				struct io_opaque_extent *ext =
+					io_opaque_data_first(data);
+
+				if (ext && !PageHighMem(ext->backing->page)) {
+					copy_page = ext->backing->page;
+					copy_off = ext->offset;
+				}
+			}
+			can_copy = !!copy_page;
+		}
+		if (can_copy) {
+			kv.iov_base = page_address(copy_page) + copy_off +
+				      cmd->offset;
+			kv.iov_len = cmd->length;
+			iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &kv, 1,
+				      cmd->length);
+		} else {
+			if (unlikely(!data->tx_cache_built))
+				io_opaque_data_build_tx_cache(store, data);
+			if (unlikely(!data->tx_nr_frags ||
+				     !READ_ONCE(store->ubuf_pool) ||
+				     !io_opaque_sends_managed(sock->sk) ||
+				     ((data->tx_inline_uarg.uarg.flags ^
+				       io_opaque_send_ubuf_flags(store)) &
+				      SKBFL_SHARED_FRAG)))
+				goto promote;
+			iov_iter_bvec(&msg.msg_iter, ITER_SOURCE,
+				      data->tx_frags, data->tx_nr_frags,
+				      cmd->offset + cmd->length);
+			if (unlikely(cmd->offset))
+				iov_iter_advance(&msg.msg_iter, cmd->offset);
+			if (unlikely(data->tx_nr_frags > 1)) {
+				unsigned int max_frags =
+					READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+
+				if (iov_iter_npages(&msg.msg_iter,
+						    max_frags + 1) > max_frags)
+					goto promote;
+			}
+			mub.uarg = (struct ubuf_info) {
+				.type = UBUF_TYPE_IO_OPAQUE_MSG,
+				.flags = io_opaque_send_ubuf_flags(store),
+			};
+			mub.pool = NULL;
+			mub.data_uarg = io_opaque_data_pick_uarg(data, sock->sk);
+			mub.data = data;
+			mub.data_pos = cmd->offset;
+			mub.direct_data = true;
+			mub.exhausted = false;
+			mub.alloc_fail = false;
+			mub.stream = false;
+			mub.pin_data = false;
+			mub.maio_refs = false;
+			mub.pp_refs = false;
+			mub.can_steal = false;
+			msg.msg_flags |= MSG_ZEROCOPY;
+			msg.msg_ubuf = &mub.uarg;
+			msg.sg_from_iter = io_opaque_sg_from_iter_data;
+		}
+	}
+
+	ret = security_socket_sendmsg(sock, &msg, cmd->length);
+	if (likely(!ret)) {
+		ret = udp_sendmsg_one_named(sock->sk, &msg, cmd->length, &copied);
+		if (unlikely(store->maio && data->mapped && !msg.msg_ubuf &&
+			     !copied && ret > 0))
+			WRITE_ONCE(data->sent, true);
+		if (trace_sock_send_length_enabled())
+			trace_sock_send_length(sock->sk, ret, 0);
+	}
+
+	if (likely(ret == cmd->length)) {
+		if (copied)
+			io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+		io_req_set_res(req, ret, 0);
+		return IOU_COMPLETE;
+	}
+	if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK) &&
+	    !(req->flags & REQ_F_NOWAIT))
+		return -EAGAIN;
+	if (ret > 0) {
+		if (copied)
+			io_opaque_count(IO_OPAQUE_STAT_BODY_COPIED, ret);
+		if ((issue_flags & IO_URING_F_NONBLOCK) &&
+		    !(req->flags & REQ_F_NOWAIT)) {
+			struct io_opaque_req *op;
+
+			refcount_inc(&data->refs);
+			op = io_opaque_datagram_send_promote(req, reg, cmd,
+							     data, ret, false);
+			if (!IS_ERR(op))
+				return -EAGAIN;
+			io_opaque_data_put(store, data);
+		}
+		req_set_fail(req);
+		io_req_set_res(req, ret, 0);
+		return IOU_COMPLETE;
+	}
+	if (ret == 0 && cmd->length) {
+		WARN_ON_ONCE(1);
+		ret = -EIO;
+	}
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	req_set_fail(req);
+	io_req_set_res(req, ret, 0);
+	return IOU_COMPLETE;
+
+promote:
+	{
+		struct io_opaque_req *op;
+
+		op = io_opaque_datagram_send_promote(req, reg, cmd, NULL, 0,
+						     false);
+		if (IS_ERR(op)) {
+			ret = PTR_ERR(op);
+			goto fail_unlock;
+		}
+		io_ring_submit_unlock(req->ctx, issue_flags);
+		return io_opaque_datagram_send(req, issue_flags);
+	}
+fail_unlock:
+	if (ret == -ERESTARTSYS)
+		ret = -EINTR;
+	req_set_fail(req);
+	io_req_set_res(req, ret, 0);
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return IOU_COMPLETE;
 }
 
 static noinline_for_stack int
@@ -12678,12 +13193,16 @@ io_opaque_datagram_send_inline(struct io_kiocb *req,
 	struct io_opaque_data *data;
 	struct io_opaque_extent *extent;
 	struct io_opaque_ubuf_pool *ubuf_pool;
-	struct io_opaque_msg_ubuf mub;
 	struct msghdr msg;
 	struct kvec kv;
-	u32 copy_max, nr = 0;
-	bool copied = false, pp_managed = false, can_copy = false;
+	u64 off, pos = 0;
+	u32 copy_max, nr = 0, done = 0, steal_in = 0, steal_out = 0;
+	bool copied = false, can_copy = false, maio_refs = false, pp_refs = false;
+	bool zero_copy = false;
 	int ret;
+
+	if (!(cmd->send_flags & IORING_OPAQUE_SEND_LAST))
+		return io_opaque_datagram_send_reuse_inline(req, cmd, issue_flags);
 
 	io_ring_submit_lock(req->ctx, issue_flags);
 	reg = io_opaque_reg_peek(req->ctx, cmd->store_id);
@@ -12723,8 +13242,14 @@ io_opaque_datagram_send_inline(struct io_kiocb *req,
 		ret = -ESTALE;
 		goto fail_unlock;
 	}
-	if (unlikely(!data->datagram || cmd->length != data->length)) {
-		ret = -EINVAL;
+	if (unlikely(data->datagram)) {
+		if (cmd->offset || cmd->length != data->length) {
+			ret = -EINVAL;
+			goto fail_unlock;
+		}
+	} else if (unlikely(cmd->offset > data->length ||
+			    cmd->length > data->length - cmd->offset)) {
+		ret = -ERANGE;
 		goto fail_unlock;
 	}
 	if (unlikely(!data->chain_validated && io_opaque_chain_check(data))) {
@@ -12737,8 +13262,10 @@ io_opaque_datagram_send_inline(struct io_kiocb *req,
 		goto promote;
 
 	memset(&msg, 0, sizeof(msg));
-	msg.msg_name = &destination;
-	msg.msg_namelen = sizeof(destination);
+	if (cmd->dst_port) {
+		msg.msg_name = &destination;
+		msg.msg_namelen = sizeof(destination);
+	}
 	msg.msg_flags = MSG_NOSIGNAL | cmd->msg_flags;
 	if (issue_flags & IO_URING_F_NONBLOCK)
 		msg.msg_flags |= MSG_DONTWAIT;
@@ -12747,45 +13274,52 @@ io_opaque_datagram_send_inline(struct io_kiocb *req,
 	if (copy_max && cmd->length && cmd->length <= copy_max && data->nr == 1) {
 		extent = io_opaque_data_first(data);
 		if (extent && !PageHighMem(extent->backing->page)) {
-			kv.iov_base = page_address(extent->backing->page) + extent->offset;
+			kv.iov_base = page_address(extent->backing->page) +
+				      extent->offset + cmd->offset;
 			kv.iov_len = cmd->length;
 			iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &kv, 1, cmd->length);
 			can_copy = true;
 		}
 	}
 	if (!can_copy) {
-		for (extent = io_opaque_data_first(data); extent;
+		off = cmd->offset;
+		for (extent = io_opaque_data_first(data);
+		     extent && done < cmd->length;
 		     extent = io_opaque_data_next(data, extent)) {
+			u32 start, bytes;
+
+			if (off >= pos + extent->length) {
+				pos += extent->length;
+				continue;
+			}
 			if (unlikely(nr == ARRAY_SIZE(inline_bv)))
 				goto promote;
+			start = off - pos;
+			bytes = min(cmd->length - done, extent->length - start);
 			bvec_set_page(&inline_bv[nr++], extent->backing->page,
-				      extent->length, extent->offset);
+				      bytes, extent->offset + start);
+			done += bytes;
+			off += bytes;
+			pos += extent->length;
+		}
+		if (unlikely(done != cmd->length)) {
+			ret = -EIO;
+			goto fail_unlock;
 		}
 		ubuf_pool = READ_ONCE(store->ubuf_pool);
-		if (!(READ_ONCE(store->send_ubuf_flags) & SKBFL_SHARED_FRAG)) {
-			if (IS_ENABLED(CONFIG_PAGE_POOL) && !store->maio &&
-			    data->pp_pooled && ubuf_pool &&
-			    io_opaque_sends_managed(sock->sk)) {
-				memset(&mub, 0, sizeof(mub));
-				mub.uarg = (struct ubuf_info) {
-					.type = UBUF_TYPE_IO_OPAQUE_MSG,
-					.flags = io_opaque_send_ubuf_flags(store),
-				};
-				mub.pool = ubuf_pool;
-				mub.steal_base = inline_bv;
-				mub.steal_nr = nr;
-				mub.steal_in =
-					io_opaque_data_steal_mask_from(data,
-								       io_opaque_data_first(data),
-								       nr, IO_OPAQUE_REF_PP);
-				mub.pp_refs = true;
-				msg.msg_flags |= MSG_ZEROCOPY;
-				msg.msg_ubuf = &mub.uarg;
-				msg.sg_from_iter = io_opaque_sg_from_iter_pp;
-				pp_managed = true;
-			} else {
-				msg.msg_flags |= MSG_SPLICE_PAGES;
-			}
+		zero_copy = !!cmd->length;
+		maio_refs = zero_copy && store->maio && data->maio_pooled &&
+			    ubuf_pool && ubuf_pool->maio;
+		pp_refs = zero_copy && IS_ENABLED(CONFIG_PAGE_POOL) &&
+			  !store->maio && data->pp_pooled && ubuf_pool;
+		if (!cmd->offset && cmd->length == data->length &&
+		    (maio_refs || pp_refs)) {
+			enum io_opaque_ref ref_kind = maio_refs ?
+				IO_OPAQUE_REF_MAIO : IO_OPAQUE_REF_PP;
+
+			steal_in = io_opaque_data_steal_mask_from(data,
+								  io_opaque_data_first(data),
+								  nr, ref_kind);
 		}
 		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, inline_bv, nr, cmd->length);
 	}
@@ -12796,24 +13330,25 @@ io_opaque_datagram_send_inline(struct io_kiocb *req,
 
 	ret = security_socket_sendmsg(sock, &msg, cmd->length);
 	if (likely(!ret)) {
-		ret = udp_sendmsg_one_named(sock->sk, &msg, cmd->length, &copied);
-		if (pp_managed && mub.steal_out)
-			io_opaque_data_apply_steal_from(data,
-							io_opaque_data_first(data),
-							nr, mub.steal_out);
-		if (unlikely(ret == -ENOMEM && pp_managed && mub.exhausted &&
-			     !mub.steal_out)) {
-			msg.msg_flags &= ~MSG_ZEROCOPY;
-			msg.msg_flags |= MSG_SPLICE_PAGES;
-			msg.msg_ubuf = NULL;
-			msg.sg_from_iter = NULL;
-			iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, inline_bv, nr,
-				      cmd->length);
+		if (can_copy) {
 			ret = udp_sendmsg_one_named(sock->sk, &msg, cmd->length,
 						    &copied);
+			if (trace_sock_send_length_enabled())
+				trace_sock_send_length(sock->sk, ret, 0);
+		} else {
+			ret = io_opaque_udp_send_bvec(store, sock->sk, &msg,
+						      zero_copy, maio_refs,
+						      pp_refs, inline_bv, nr,
+						      steal_in, &steal_out,
+						      &copied);
+			if (steal_out)
+				io_opaque_data_apply_steal_from(data,
+								io_opaque_data_first(data),
+								nr, steal_out);
+			if (unlikely(store->maio && data->mapped &&
+				     !msg.msg_ubuf && !copied && ret > 0))
+				WRITE_ONCE(data->sent, true);
 		}
-		if (trace_sock_send_length_enabled())
-			trace_sock_send_length(sock->sk, ret, 0);
 	}
 
 	if (likely(ret == cmd->length)) {
@@ -12827,7 +13362,8 @@ io_opaque_datagram_send_inline(struct io_kiocb *req,
 	    !(req->flags & REQ_F_NOWAIT)) {
 		struct io_opaque_req *op;
 
-		op = io_opaque_datagram_send_promote(req, reg, cmd, data, 0);
+		op = io_opaque_datagram_send_promote(req, reg, cmd, data, 0,
+						     true);
 		if (IS_ERR(op)) {
 			io_opaque_data_put(store, data);
 			ret = PTR_ERR(op);
@@ -12842,7 +13378,8 @@ io_opaque_datagram_send_inline(struct io_kiocb *req,
 		    !(req->flags & REQ_F_NOWAIT)) {
 			struct io_opaque_req *op;
 
-			op = io_opaque_datagram_send_promote(req, reg, cmd, data, ret);
+			op = io_opaque_datagram_send_promote(req, reg, cmd,
+							     data, ret, true);
 			if (!IS_ERR(op))
 				return -EAGAIN;
 		}
@@ -12868,7 +13405,8 @@ promote:
 	{
 		struct io_opaque_req *op;
 
-		op = io_opaque_datagram_send_promote(req, reg, cmd, NULL, 0);
+		op = io_opaque_datagram_send_promote(req, reg, cmd, NULL, 0,
+						     false);
 		if (IS_ERR(op)) {
 			ret = PTR_ERR(op);
 			goto fail_unlock;
